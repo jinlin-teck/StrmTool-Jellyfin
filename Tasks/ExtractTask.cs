@@ -372,7 +372,7 @@ namespace StrmTool
             await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                _logger.LogDebug("Auto-extracting media info for new strm file: {Name}", fileName);
+                _logger.LogDebug("Auto-extracting media info for STRM file: {Name}", fileName);
 
                 var beforeStreams = _mediaInfoService.GetItemMediaStreams(item);
                 _logger.LogDebug("Before: {Count} streams", beforeStreams.Count);

@@ -12,7 +12,7 @@ using MediaBrowser.Controller.Persistence;
 namespace StrmTool
 {
     /// <summary>
-    /// 监听Item更新事件，当strm文件的Size等元数据被重置时，从缓存恢复
+    /// 在后台恢复被重置的元数据，并识别已换源的 STRM 视频。
     /// </summary>
     public class ItemUpdateListener : IDisposable
     {
@@ -23,6 +23,8 @@ namespace StrmTool
         private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private volatile PluginConfiguration _config;
         private volatile bool _isDisposed = false;
+
+        internal event EventHandler<BaseItem> StrmSourceChanged;
 
         public ItemUpdateListener(
             ILibraryManager libraryManager,
@@ -135,14 +137,36 @@ namespace StrmTool
                     return;
                 }
 
-                var cacheData = await _mediaCache.GetFullCacheAsync(item.Path, cancellationToken: _disposeCts.Token)
+                bool checkSourceChange = StrmSourceChanged != null && item is Video &&
+                    config.EnableAutoExtract && config.VerifyStrmContentHash;
+                var cacheData = await _mediaCache.GetFullCacheAsync(item.Path,
+                    verifyContentHash: checkSourceChange ? false : null, cancellationToken: _disposeCts.Token)
                     .ConfigureAwait(false);
-                if (cacheData == null || !StrmMediaInfoService.NeedsRestore(item, cacheData, _libraryManager))
+                if (cacheData == null)
                 {
                     return;
                 }
 
-                await RestoreItemMetadataAsync(taskKey, fileName).ConfigureAwait(false);
+                if (checkSourceChange)
+                {
+                    // A mismatch between two known fingerprints is evidence of a new source.
+                    var currentHash = MediaInfoCache.GetStrmContentHash(item.Path);
+                    if (currentHash == null || string.IsNullOrEmpty(cacheData.StrmContentHash))
+                    {
+                        return;
+                    }
+
+                    if (!string.Equals(currentHash, cacheData.StrmContentHash, StringComparison.Ordinal))
+                    {
+                        StrmSourceChanged?.Invoke(this, item);
+                        return;
+                    }
+                }
+
+                if (StrmMediaInfoService.NeedsRestore(item, cacheData, _libraryManager))
+                {
+                    await RestoreItemMetadataAsync(taskKey, fileName).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {

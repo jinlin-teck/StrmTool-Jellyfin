@@ -11,6 +11,7 @@ using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Persistence;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
@@ -48,6 +49,114 @@ public sealed class MediaInfoServiceTests
         Assert.Equal(1, item.Saves);
         Assert.Equal(0, subtitle.Index);
         Assert.Equal(2, incoming[2].Index);
+    }
+
+    [Theory]
+    [InlineData(EmbeddedSubtitleOptions.AllowAll, true, true)]
+    [InlineData(EmbeddedSubtitleOptions.AllowText, true, false)]
+    [InlineData(EmbeddedSubtitleOptions.AllowImage, false, true)]
+    [InlineData(EmbeddedSubtitleOptions.AllowNone, false, false)]
+    public async Task SavingStrmVideoStreamsAppliesLibrarySubtitlePolicy(
+        EmbeddedSubtitleOptions policy, bool keepText, bool keepImage)
+    {
+        var item = new TestVideo
+        {
+            Id = Guid.NewGuid(), Path = "/movie.strm",
+            Streams = new List<MediaStream>
+            {
+                new() { Type = MediaStreamType.Subtitle, IsExternal = true, Path = "/movie.zh.srt" },
+                new() { Type = MediaStreamType.Audio, IsExternal = true, Path = "/movie.en.aac" }
+            }
+        };
+        var incoming = new List<MediaStream>
+        {
+            new() { Index = 0, Type = MediaStreamType.Video },
+            new() { Index = 1, Type = MediaStreamType.Subtitle, Codec = "subrip" },
+            new() { Index = 2, Type = MediaStreamType.Audio },
+            new() { Index = 3, Type = MediaStreamType.Subtitle, Codec = "pgssub" }
+        };
+        var library = Proxy<ILibraryManager>((method, args) =>
+        {
+            Assert.Equal(nameof(ILibraryManager.GetLibraryOptions), method.Name);
+            Assert.Same(item, args[0]);
+            return new LibraryOptions { AllowEmbeddedSubtitles = policy };
+        });
+        var repository = Proxy<IMediaStreamRepository>((method, args) =>
+        {
+            item.Streams = ((IReadOnlyList<MediaStream>)args[1]).ToList();
+            return null;
+        });
+        var service = new StrmMediaInfoService(library, null, repository, NullLogger.Instance);
+
+        var saved = await service.SaveMediaStreamsAsync(item, incoming, CancellationToken.None);
+
+        Assert.Equal(4, incoming.Count);
+        Assert.Equal(saved.Select(s => s.Index), item.Streams.Select(s => s.Index));
+        Assert.Contains(saved, s => s.Type == MediaStreamType.Audio && s.Index == 2);
+        Assert.Equal(keepText, saved.Any(s => s.Index == 1 && s.Codec == "subrip"));
+        Assert.Equal(keepImage, saved.Any(s => s.Index == 3 && s.Codec == "pgssub"));
+        Assert.Contains(saved, s => s.IsExternal && s.Index == 4 && s.Path == "/movie.zh.srt");
+        Assert.Contains(saved, s => s.IsExternal && s.Index == 5 && s.Path == "/movie.en.aac");
+        Assert.Equal(0, item.DefaultVideoStreamIndex);
+        Assert.True(item.HasSubtitles);
+    }
+
+    [Fact]
+    public async Task ExtractionKeepsCompleteProbeCacheAndAppliesCurrentLibraryPolicyOnRestore()
+    {
+        var directory = Directory.CreateTempSubdirectory("strmtool-subtitles-");
+        try
+        {
+            var item = new TestVideo { Id = Guid.NewGuid(), Path = Path.Combine(directory.FullName, "movie.strm"), HasSubtitles = true };
+            File.WriteAllText(item.Path, "https://example.invalid/movie.mkv");
+            var libraryOptions = new LibraryOptions { AllowEmbeddedSubtitles = EmbeddedSubtitleOptions.AllowNone };
+            var library = Proxy<ILibraryManager>((method, args) =>
+                method.Name == nameof(ILibraryManager.GetLibraryOptions) ? libraryOptions : null);
+            var mediaInfo = new MediaInfo
+            {
+                MediaStreams = new List<MediaStream>
+                {
+                    new() { Index = 0, Type = MediaStreamType.Video },
+                    new() { Index = 1, Type = MediaStreamType.Subtitle, Codec = "subrip" },
+                    new() { Index = 2, Type = MediaStreamType.Subtitle, Codec = "pgssub" }
+                }
+            };
+            int probes = 0;
+            var encoder = Proxy<IMediaEncoder>((method, args) =>
+            {
+                probes++;
+                return Task.FromResult(mediaInfo);
+            });
+            var repository = Proxy<IMediaStreamRepository>((method, args) =>
+            {
+                item.Streams = ((IReadOnlyList<MediaStream>)args[1]).ToList();
+                return null;
+            });
+            using var task = new ExtractHarness(library, encoder, repository, cacheEnabled: true, ignoreCache: false);
+
+            await task.ExtractSingleItemAsync(item, CancellationToken.None);
+            Assert.Single(item.Streams);
+            Assert.False(item.HasSubtitles);
+
+            var cache = new MediaInfoCache(NullLogger.Instance);
+            Assert.True(cache.TryGetFullCache(item.Path, out var cached));
+            Assert.Equal(new[] { 0, 1, 2 }, cached.MediaStreams.Select(s => s.Index));
+
+            libraryOptions.AllowEmbeddedSubtitles = EmbeddedSubtitleOptions.AllowAll;
+            await task.ExtractSingleItemAsync(item, CancellationToken.None);
+            Assert.Equal(new[] { 0, 1, 2 }, item.Streams.Select(s => s.Index));
+            Assert.True(item.HasSubtitles);
+
+            libraryOptions.AllowEmbeddedSubtitles = EmbeddedSubtitleOptions.AllowNone;
+            await task.ExtractSingleItemAsync(item, CancellationToken.None);
+            Assert.Single(item.Streams);
+            Assert.False(item.HasSubtitles);
+            Assert.Equal(1, probes);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 
     [Theory]

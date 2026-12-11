@@ -85,6 +85,49 @@ namespace StrmTool.Tests
         }
 
         [Theory]
+        [InlineData("https://example.invalid/b.mkv", true, true, true)]
+        [InlineData("  https://example.invalid/a.mkv\n", true, true, false)]
+        [InlineData("", true, true, false)]
+        [InlineData("https://example.invalid/b.mkv", false, true, false)]
+        [InlineData("https://example.invalid/b.mkv", true, false, false)]
+        public async Task UpdatedStrmVideoQueuesExtractionOnlyForConfirmedSourceChange(
+            string target, bool autoExtract, bool verifyHash, bool shouldQueue)
+        {
+            var directory = Directory.CreateTempSubdirectory("strmtool-update-");
+            try
+            {
+                var item = new LibraryVideo { Id = Guid.NewGuid(), Path = Path.Combine(directory.FullName, "movie.strm") };
+                File.WriteAllText(item.Path, "https://example.invalid/a.mkv");
+                var cache = new MediaInfoCache(NullLogger.Instance, () => verifyHash);
+                Assert.True(await cache.SaveFullCacheAsync(item.Path, ((IHasMediaSources)item).GetMediaStreams(), CacheMeta(100, 1000, "mkv")));
+                File.WriteAllText(item.Path, target);
+
+                var library = DispatchProxy.Create<ILibraryManager, NoOpLibraryProxy>();
+                ((NoOpLibraryProxy)(object)library).Items = new List<BaseItem> { item };
+                using var listener = new ItemUpdateListener(library, NullLogger.Instance, new PluginConfiguration
+                {
+                    EnableAutoExtract = autoExtract,
+                    VerifyStrmContentHash = verifyHash
+                }, cache);
+                var listenerType = typeof(ItemUpdateListener);
+                BaseItem queued = null;
+                var changed = listenerType.GetEvent("StrmSourceChanged", BindingFlags.Instance | BindingFlags.NonPublic);
+                EventHandler<BaseItem> onChanged = (_, detected) => queued = detected;
+                changed.GetAddMethod(nonPublic: true).Invoke(listener, new object[] { onChanged });
+
+                var completion = new TaskCompletionSource<bool>();
+                var evaluate = listenerType.GetMethod("EvaluateRestoreAsync", BindingFlags.Instance | BindingFlags.NonPublic);
+                await (Task)evaluate.Invoke(listener, new object[] { item.Id, "movie", completion });
+
+                Assert.Same(shouldQueue ? item : null, queued);
+            }
+            finally
+            {
+                directory.Delete(recursive: true);
+            }
+        }
+
+        [Theory]
         [InlineData(false)]
         [InlineData(true)]
         public void AutoExtractQueuesExistingStreamsWithoutReadingThemOnEventThread(bool forceRefresh)
@@ -268,8 +311,12 @@ namespace StrmTool.Tests
         public class NoOpLibraryProxy : DispatchProxy
         {
             public List<BaseItem> Items { get; set; }
-            protected override object Invoke(MethodInfo targetMethod, object[] args) =>
-                targetMethod.Name == "GetItemList" ? Items : null;
+            protected override object Invoke(MethodInfo targetMethod, object[] args) => targetMethod.Name switch
+            {
+                "GetItemList" => Items,
+                "GetItemById" => Items?.Find(item => item.Id == (Guid)args[0]),
+                _ => null
+            };
         }
     }
 }

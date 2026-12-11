@@ -36,6 +36,8 @@ namespace StrmTool
             _onStrmFileDetected = OnStrmFileDetected;
 
             var config = configProvider() ?? new PluginConfiguration();
+            // worker 数量固定为启动时的 MaxConcurrentExtract（修改需重启生效）
+            _queue = new AutoExtractQueue(config.MaxConcurrentExtract, handler, logger);
 
             try
             {
@@ -50,14 +52,12 @@ namespace StrmTool
             try
             {
                 _updateListener = new ItemUpdateListener(libraryManager, logger, config, mediaCache);
+                _updateListener.StrmSourceChanged += _onStrmFileDetected;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to initialize item update listener");
             }
-
-            // worker 数量固定为启动时的 MaxConcurrentExtract（修改需重启生效）
-            _queue = new AutoExtractQueue(config.MaxConcurrentExtract, handler, logger);
         }
 
         private void OnStrmFileDetected(object sender, BaseItem item)
@@ -116,6 +116,7 @@ namespace StrmTool
 
                 if (_updateListener != null)
                 {
+                    _updateListener.StrmSourceChanged -= _onStrmFileDetected;
                     _updateListener.Dispose();
                     _updateListener = null;
                 }

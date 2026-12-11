@@ -12,6 +12,7 @@ using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Persistence;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
@@ -86,13 +87,21 @@ namespace StrmTool
         public async Task<List<MediaStream>> SaveMediaStreamsAsync(
             BaseItem item, List<MediaStream> mediaStreams, CancellationToken cancellationToken)
         {
+            var (saved, _) = await MergeAndSaveMediaStreamsAsync(item, mediaStreams, cancellationToken).ConfigureAwait(false);
+            return saved;
+        }
+
+        private async Task<(List<MediaStream> Saved, List<MediaStream> Unfiltered)> MergeAndSaveMediaStreamsAsync(
+            BaseItem item, List<MediaStream> mediaStreams, CancellationToken cancellationToken)
+        {
             cancellationToken.ThrowIfCancellationRequested();
-            var streams = MergeExternalStreams(mediaStreams, GetItemMediaStreams(item));
+            var merged = MergeExternalStreams(mediaStreams, GetItemMediaStreams(item));
             if (item is Audio audio)
             {
-                LocalLyricLocator.ApplyAudioLyrics(audio, streams, _logger);
+                LocalLyricLocator.ApplyAudioLyrics(audio, merged, _logger);
             }
 
+            var streams = item is Video && IsStrmFile(item.Path) ? ApplyEmbeddedSubtitlePolicy(item, merged) : merged;
             _mediaStreamRepository.SaveMediaStreams(item.Id, streams, cancellationToken);
             if (item is Video video)
             {
@@ -106,7 +115,21 @@ namespace StrmTool
                 await SyncAudioRelationshipsAsync(savedAudio, cancellationToken).ConfigureAwait(false);
             }
 
-            return streams;
+            return (streams, merged);
+        }
+
+        private List<MediaStream> ApplyEmbeddedSubtitlePolicy(BaseItem item, List<MediaStream> streams)
+        {
+            var policy = _libraryManager?.GetLibraryOptions(item)?.AllowEmbeddedSubtitles;
+            if (policy is not (EmbeddedSubtitleOptions.AllowNone or EmbeddedSubtitleOptions.AllowText or EmbeddedSubtitleOptions.AllowImage))
+            {
+                return streams;
+            }
+
+            // Keep the merged streams and their indices available for reuse under another library policy.
+            return streams.Where(stream => stream.Type != MediaStreamType.Subtitle || stream.IsExternal ||
+                (policy == EmbeddedSubtitleOptions.AllowText && stream.IsTextSubtitleStream) ||
+                (policy == EmbeddedSubtitleOptions.AllowImage && !stream.IsTextSubtitleStream)).ToList();
         }
 
         private static bool IsExternalOrLyricStream(MediaStream stream)
@@ -250,10 +273,11 @@ namespace StrmTool
 
                     // A fresh probe is authoritative even when cache reads/writes are disabled.
                     ApplyProbeMetadata(item, result);
-                    result.MediaStreams = await SaveMediaStreamsAsync(item, result.MediaStreams, cancellationToken).ConfigureAwait(false);
+                    var (saved, unfiltered) = await MergeAndSaveMediaStreamsAsync(item, result.MediaStreams, cancellationToken).ConfigureAwait(false);
+                    result.MediaStreams = unfiltered;
 
                     _logger.LogDebug("Successfully saved {Count} media streams and metadata for {Name}",
-                        mediaInfo.MediaStreams.Count, fileName);
+                        saved.Count, fileName);
                     return result;
                 }
 
