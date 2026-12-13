@@ -4,7 +4,7 @@
 
 **StrmTool** is a `.strm` media enhancement plugin built for Jellyfin. By pre-extracting technical media information (video codec, resolution, HDR, audio tracks, subtitles, etc.), persisting local caches, protecting metadata from being reset, and enabling direct playback for `.strm` audio files, it dramatically improves library presentation and playback startup speed for cloud and remote media streams.
 
-> **Current Version**: `v2.6.3` (Targets **Jellyfin 12.1.0** / .NET 10; if you are using **Emby** or a **Jellyfin version earlier than 12**, please visit the [StrmTool repository](https://github.com/jinlin-teck/StrmTool) to download the Emby edition or legacy Jellyfin plugin builds)
+> **Current Version**: `v2.6.4` (Targets **Jellyfin 12.1.0** / .NET 10; if you are using **Emby** or a **Jellyfin version earlier than 12**, please visit the [StrmTool repository](https://github.com/jinlin-teck/StrmTool) to download the Emby edition or legacy Jellyfin plugin builds)
 >
 > **Recommended Companion**: Need to batch-generate `.strm` files from OpenList / Alist cloud drives? Check out my companion project [openlist-strm](https://github.com/jinlin-teck/openlist-strm) — a lightweight `.strm` generator service with WebUI that pairs seamlessly with this plugin.
 
@@ -39,7 +39,7 @@
 
 ## 📦 Installation
 
-> ⚠️ **Compatibility**: Version `v2.6.3` is built specifically for **Jellyfin 12.1.0** (.NET 10) and is not compatible with Jellyfin versions earlier than 12 (such as 10.11.x or older). If you are running an earlier Jellyfin version or need legacy plugin builds, please download them from the [StrmTool repository](https://github.com/jinlin-teck/StrmTool).
+> ⚠️ **Compatibility**: Version `v2.6.4` is built specifically for **Jellyfin 12.1.0** (.NET 10) and is not compatible with Jellyfin versions earlier than 12 (such as 10.11.x or older). If you are running an earlier Jellyfin version or need legacy plugin builds, please download them from the [StrmTool repository](https://github.com/jinlin-teck/StrmTool).
 
 ### Method 1: Install via Jellyfin Plugin Repository (Recommended, Supports Updates)
 

@@ -85,40 +85,105 @@ namespace StrmTool
                 items, _semaphore, _config.MaxConcurrentExtract, processItemAsync, progress, _logger, cancellationToken);
         }
 
-        /// <summary>
-        /// 尝试从缓存加载媒体流，如果成功则直接保存
-        /// </summary>
-        /// <param name="item">库条目</param>
-        /// <param name="cancellationToken">取消令牌</param>
-        /// <returns>是否成功从缓存加载</returns>
-        private async Task<bool> TryLoadFromCacheAsync(BaseItem item, CancellationToken cancellationToken)
+        internal enum ExtractItemOutcome
         {
-            if (!_config.EnableMediaInfoCache || _config.ForceRefreshIgnoreCache)
-            {
-                return false;
-            }
+            CacheHit,
+            CacheRebuiltLocally,
+            ProbeSucceeded,
+            ProbeFailed,
+            CacheWriteFailed,
+            ReadFailed,
+            SaveFailed
+        }
 
-            var cacheData = await _mediaCache.GetFullCacheAsync(item.Path, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-            if (cacheData?.MediaStreams == null || cacheData.MediaStreams.Count == 0)
+        internal readonly record struct ProcessItemResult(
+            ExtractItemOutcome Outcome,
+            List<MediaStream> BeforeStreams,
+            List<MediaStream> AfterStreams,
+            bool Probed,
+            bool CacheWriteFailed)
+        {
+            public bool Succeeded => Outcome is ExtractItemOutcome.CacheHit
+                or ExtractItemOutcome.CacheRebuiltLocally
+                or ExtractItemOutcome.ProbeSucceeded;
+        }
+
+        private sealed class ExtractionRunStats
+        {
+            public int CacheHits;
+            public int CacheRebuilt;
+            public int ProbeSucceeded;
+            public int ProbeFailed;
+            public int CacheWriteFailed;
+            public int ReadFailed;
+            public int SaveFailed;
+
+            public void Record(ProcessItemResult result)
             {
-                return false;
+                switch (result.Outcome)
+                {
+                    case ExtractItemOutcome.CacheHit:
+                        Interlocked.Increment(ref CacheHits);
+                        break;
+                    case ExtractItemOutcome.CacheRebuiltLocally:
+                        Interlocked.Increment(ref CacheRebuilt);
+                        break;
+                    case ExtractItemOutcome.ProbeSucceeded:
+                        Interlocked.Increment(ref ProbeSucceeded);
+                        break;
+                    case ExtractItemOutcome.ProbeFailed:
+                        Interlocked.Increment(ref ProbeFailed);
+                        break;
+                    case ExtractItemOutcome.ReadFailed:
+                        Interlocked.Increment(ref ReadFailed);
+                        break;
+                    case ExtractItemOutcome.SaveFailed:
+                        Interlocked.Increment(ref SaveFailed);
+                        break;
+                }
+
+                if (result.CacheWriteFailed)
+                {
+                    Interlocked.Increment(ref CacheWriteFailed);
+                }
+            }
+        }
+
+        private enum CacheLoadOutcome
+        {
+            Loaded,
+            Miss,
+            SaveFailed
+        }
+
+        /// <summary>
+        /// 使用已读取的缓存数据与库流快照加载并保存媒体流，随后恢复缺失元数据。
+        /// 先持久化流再恢复元数据，避免保存失败时污染条目内存字段；保存失败时不退回远程探测。
+        /// </summary>
+        private async Task<CacheLoadOutcome> TryLoadFromCacheAsync(
+            BaseItem item,
+            MediaInfoCacheData cacheData,
+            List<MediaStream> existingStreams,
+            string logPrefix,
+            CancellationToken cancellationToken)
+        {
+            if (cacheData == null || !StrmMediaInfoService.HasUsableMediaStreamsForItem(item, cacheData.MediaStreams))
+            {
+                return CacheLoadOutcome.Miss;
             }
 
             // 旧版缓存尚未探测音频内嵌标签：若当前音频仍缺少专辑/艺术家信息，走一次探测以补齐标签并升级缓存
             if (cacheData.AudioTagsProbed != true &&
                 StrmMediaInfoService.HasMissingAudioMetadata(item, _libraryManager))
             {
-                return false;
+                return CacheLoadOutcome.Miss;
             }
 
             try
             {
-                StrmMediaInfoService.TryRestoreMetadataFromCache(item, cacheData, _libraryManager);
-                await _mediaInfoService.SaveMediaStreamsAsync(item, cacheData.MediaStreams, cancellationToken).ConfigureAwait(false);
+                await _mediaInfoService.SaveMediaStreamsAsync(item, cacheData.MediaStreams, existingStreams, cancellationToken).ConfigureAwait(false);
                 _logger.LogInformation("{Name}: Used cached media info ({Count} streams)",
                     item.Name, cacheData.MediaStreams.Count);
-                return true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -127,8 +192,17 @@ namespace StrmTool
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "{Name}: Failed to save cached media streams", item.Name);
-                return false;
+                return CacheLoadOutcome.SaveFailed;
             }
+
+            if (StrmMediaInfoService.NeedsRestore(item, cacheData, _libraryManager) &&
+                await StrmMediaInfoService.RestoreMetadataFromCacheAsync(
+                    item, cacheData, _libraryManager, cancellationToken, _logger).ConfigureAwait(false))
+            {
+                _logger.LogInformation("{Prefix} - Restored metadata for {Name} (Size={Size})", logPrefix, item.Name, cacheData.Size);
+            }
+
+            return CacheLoadOutcome.Loaded;
         }
 
         private bool NeedsAudioMetadataRefresh(BaseItem item, bool checkParentAlbum = false)
@@ -143,21 +217,274 @@ namespace StrmTool
                 return true;
             }
 
-            if (!_mediaCache.TryGetFullCache(item.Path, out var cacheData))
+            var read = _mediaCache.ReadFullCache(item.Path);
+            if (read.Status == CacheReadStatus.ReadFailed)
+            {
+                return false;
+            }
+
+            if (!read.IsValid)
             {
                 return true;
             }
 
-            return cacheData.AudioTagsProbed != true ||
-                   StrmMediaInfoService.NeedsRestore(item, cacheData, checkParentAlbum ? _libraryManager : null);
+            return read.Data.AudioTagsProbed != true ||
+                   StrmMediaInfoService.NeedsRestore(item, read.Data, checkParentAlbum ? _libraryManager : null);
         }
 
         private bool HasInvalidCache(BaseItem item)
         {
-            return _config.EnableMediaInfoCache &&
-                   !_config.ForceRefreshIgnoreCache &&
-                   _mediaCache.HasCacheFile(item.Path) &&
-                   !_mediaCache.TryGetCachedMediaStreams(item.Path, out _);
+            if (!_config.EnableMediaInfoCache || _config.ForceRefreshIgnoreCache)
+            {
+                return false;
+            }
+
+            var read = _mediaCache.ReadMediaStreamsCache(item.Path);
+            return read.Status switch
+            {
+                CacheReadStatus.Valid => !StrmMediaInfoService.HasUsableMediaStreamsForItem(item, read.Data.MediaStreams),
+                CacheReadStatus.Invalid => true,
+                CacheReadStatus.Missing => _mediaCache.HasPendingCacheRebuild(item.Path),
+                CacheReadStatus.ReadFailed => false,
+                _ => false
+            };
+        }
+
+        /// <summary>
+        /// 当坏缓存已被隔离待重建或已有有效缓存缺少可用媒体流（如纯元数据缓存）、且库内具备完整信息时，
+        /// 优先保留原有效元数据并在本地重建缓存，避免不必要的远程探测。
+        /// 临时读取失败（ReadFailed）绝不进入本逻辑。
+        /// </summary>
+        private async Task<(bool Rebuilt, bool CacheWriteFailed)> TryRebuildCacheLocallyAsync(
+            BaseItem item,
+            List<MediaStream> beforeStreams,
+            CacheReadResult cacheRead,
+            string logPrefix,
+            CancellationToken cancellationToken)
+        {
+            if (!_config.EnableMediaInfoCache ||
+                _config.ForceRefreshIgnoreCache ||
+                _config.ForceRefreshIgnoreExisting)
+            {
+                return (false, false);
+            }
+
+            if (cacheRead.Status == CacheReadStatus.ReadFailed)
+            {
+                return (false, false);
+            }
+
+            if (!StrmMediaInfoService.HasUsableMediaStreamsForItem(item, beforeStreams) ||
+                StrmMediaInfoService.HasMissingLocalLyrics(item, beforeStreams) ||
+                NeedsAudioMetadataRefresh(item, checkParentAlbum: true))
+            {
+                return (false, false);
+            }
+
+            bool hasPreservableExistingCache = cacheRead.IsValid &&
+                                               !StrmMediaInfoService.HasUsableMediaStreamsForItem(item, cacheRead.Data.MediaStreams);
+            bool pendingRebuild = !hasPreservableExistingCache &&
+                                  (cacheRead.Status == CacheReadStatus.Invalid ||
+                                   (cacheRead.Status == CacheReadStatus.Missing && _mediaCache.HasPendingCacheRebuild(item.Path)));
+
+            if (!hasPreservableExistingCache && !pendingRebuild)
+            {
+                return (false, false);
+            }
+
+            // 已隔离且无法读取原缓存元数据时，必须确认库内技术元数据完整，防止把 Jellyfin 重置值固化进缓存
+            if (pendingRebuild && !HasCompleteTechnicalMetadataForLocalRebuild(item, beforeStreams))
+            {
+                _logger.LogDebug("{Prefix} - {Name}: Library metadata incomplete for quarantined cache rebuild; falling back to probe",
+                    logPrefix, item.Name);
+                return (false, false);
+            }
+
+            if (string.IsNullOrWhiteSpace(StrmMediaInfoService.ReadStrmTargetPath(item.Path, _logger)))
+            {
+                _logger.LogWarning("{Prefix} - {Name}: STRM file missing, empty, or unreadable; skipping local cache rebuild",
+                    logPrefix, item.Name);
+                return (false, true);
+            }
+
+            // 存在有效原缓存（如纯元数据缓存 mediaStreams: []）时，先用其恢复缺失元数据，再合并库内媒体流
+            if (hasPreservableExistingCache && StrmMediaInfoService.NeedsRestore(item, cacheRead.Data, _libraryManager))
+            {
+                await StrmMediaInfoService.RestoreMetadataFromCacheAsync(
+                    item, cacheRead.Data, _libraryManager, cancellationToken, _logger).ConfigureAwait(false);
+            }
+
+            var metadata = MediaInfoCacheData.FromLibraryItem(item, beforeStreams, _libraryManager);
+            if (hasPreservableExistingCache)
+            {
+                MergePreservedCacheMetadata(metadata, cacheRead.Data);
+            }
+
+            bool saved = await _mediaCache.SaveFullCacheAsync(
+                item.Path,
+                beforeStreams,
+                metadata,
+                onlyIfMissing: pendingRebuild,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (saved)
+            {
+                _logger.LogInformation("{Prefix} - {Name}: Rebuilt media info cache locally from library ({Count} streams)",
+                    logPrefix, item.Name, beforeStreams.Count);
+                return (true, false);
+            }
+
+            // 并发场景下若已有其他路径刚写好有效缓存，视为已重建完成
+            if (pendingRebuild)
+            {
+                var recheck = _mediaCache.ReadMediaStreamsCache(item.Path);
+                if (recheck.IsValid && StrmMediaInfoService.HasUsableMediaStreamsForItem(item, recheck.Data.MediaStreams))
+                {
+                    return (true, false);
+                }
+            }
+
+            _logger.LogWarning("{Prefix} - {Name}: Failed to rebuild media info cache locally", logPrefix, item.Name);
+            return (false, true);
+        }
+
+        private static bool HasCompleteTechnicalMetadataForLocalRebuild(BaseItem item, IReadOnlyList<MediaStream> streams)
+        {
+            if (item == null || !StrmMediaInfoService.HasUsableMediaStreamsForItem(item, streams))
+            {
+                return false;
+            }
+
+            if (item.RunTimeTicks.GetValueOrDefault() <= 0)
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(item.Container) ||
+                string.Equals(item.Container, "strm", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            long size = item.Size.GetValueOrDefault();
+            if (size <= 0)
+            {
+                return false;
+            }
+
+            long minExpectedSize = 1024;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(item.Path) && File.Exists(item.Path))
+                {
+                    minExpectedSize = Math.Max(minExpectedSize, new FileInfo(item.Path).Length * 2);
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+            {
+            }
+
+            if (size <= minExpectedSize)
+            {
+                return false;
+            }
+
+            if (item is Video || item.MediaType == Jellyfin.Data.Enums.MediaType.Video)
+            {
+                bool hasResolution = (item.Width > 0 && item.Height > 0) ||
+                                     StrmMediaInfoService.GetHighestResolutionVideoStream(streams) != null;
+                if (!hasResolution)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static void MergePreservedCacheMetadata(MediaInfoCacheData target, MediaInfoCacheData preserved)
+        {
+            if (target == null || preserved == null)
+            {
+                return;
+            }
+
+            if (preserved.Size > 0 && (target.Size <= 0 || target.Size < preserved.Size / 10))
+            {
+                target.Size = preserved.Size;
+            }
+
+            if (preserved.RunTimeTicks.GetValueOrDefault() > 0 && target.RunTimeTicks.GetValueOrDefault() <= 0)
+            {
+                target.RunTimeTicks = preserved.RunTimeTicks;
+            }
+
+            if ((string.IsNullOrWhiteSpace(target.Container) ||
+                 string.Equals(target.Container, "strm", StringComparison.OrdinalIgnoreCase)) &&
+                !string.IsNullOrWhiteSpace(preserved.Container))
+            {
+                target.Container = preserved.Container;
+            }
+
+            if (target.Width <= 0 && preserved.Width > 0)
+            {
+                target.Width = preserved.Width;
+            }
+
+            if (target.Height <= 0 && preserved.Height > 0)
+            {
+                target.Height = preserved.Height;
+            }
+
+            if (target.TotalBitrate <= 0 && preserved.TotalBitrate > 0)
+            {
+                target.TotalBitrate = preserved.TotalBitrate;
+            }
+
+            if (target.AudioTagsProbed != true && preserved.AudioTagsProbed.HasValue)
+            {
+                target.AudioTagsProbed = preserved.AudioTagsProbed;
+            }
+
+            if (string.IsNullOrWhiteSpace(target.Title) && !string.IsNullOrWhiteSpace(preserved.Title))
+            {
+                target.Title = preserved.Title;
+            }
+
+            if (string.IsNullOrWhiteSpace(target.Album) && !string.IsNullOrWhiteSpace(preserved.Album))
+            {
+                target.Album = preserved.Album;
+            }
+
+            if ((target.Artists == null || target.Artists.Count == 0) && preserved.Artists is { Count: > 0 })
+            {
+                target.Artists = preserved.Artists.ToList();
+            }
+
+            if ((target.AlbumArtists == null || target.AlbumArtists.Count == 0) && preserved.AlbumArtists is { Count: > 0 })
+            {
+                target.AlbumArtists = preserved.AlbumArtists.ToList();
+            }
+
+            if (!target.TrackNumber.HasValue && preserved.TrackNumber.HasValue)
+            {
+                target.TrackNumber = preserved.TrackNumber;
+            }
+
+            if (!target.DiscNumber.HasValue && preserved.DiscNumber.HasValue)
+            {
+                target.DiscNumber = preserved.DiscNumber;
+            }
+
+            if (!target.ProductionYear.HasValue && preserved.ProductionYear.HasValue)
+            {
+                target.ProductionYear = preserved.ProductionYear;
+            }
+
+            if ((target.Genres == null || target.Genres.Count == 0) && preserved.Genres is { Count: > 0 })
+            {
+                target.Genres = preserved.Genres.ToList();
+            }
         }
 
         /// <summary>
@@ -165,21 +492,28 @@ namespace StrmTool
         /// </summary>
         /// <param name="item">库条目</param>
         /// <param name="cancellationToken">取消令牌</param>
-        /// <returns>探测结果</returns>
-        private async Task<MediaProbeResult> ProbeAndCacheAsync(BaseItem item, CancellationToken cancellationToken)
+        /// <returns>探测结果与缓存写入状态</returns>
+        private async Task<(MediaProbeResult Result, bool CacheWriteFailed)> ProbeAndCacheAsync(
+            BaseItem item, CancellationToken cancellationToken)
         {
             var probeResult = await _mediaInfoService.ProbeMediaStreamsAsync(item, cancellationToken).ConfigureAwait(false);
+            bool cacheWriteFailed = false;
 
             if (_config.EnableMediaInfoCache && probeResult.Success)
             {
-                await _mediaCache.SaveFullCacheAsync(
+                bool saved = await _mediaCache.SaveFullCacheAsync(
                     item.Path,
                     probeResult.MediaStreams,
                     MediaInfoCacheData.FromProbeResult(probeResult),
                     cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (!saved)
+                {
+                    cacheWriteFailed = true;
+                    _logger.LogWarning("{Name}: Probe succeeded, but failed to write cache file", item.Name);
+                }
             }
 
-            return probeResult;
+            return (probeResult, cacheWriteFailed);
         }
 
         /// <summary>
@@ -223,11 +557,15 @@ namespace StrmTool
                 {
                     try
                     {
-                        var mediaStreams = _mediaInfoService.GetItemMediaStreams(item);
-                        bool hasVideo = mediaStreams.Any(s => s.Type == MediaStreamType.Video);
-                        bool hasAudio = mediaStreams.Any(s => s.Type == MediaStreamType.Audio);
+                        if (!_mediaInfoService.TryGetItemMediaStreams(item, out var mediaStreams))
+                        {
+                            _logger.LogWarning("Skipping {Name} during scan: failed to read existing media streams", item.Name);
+                            return false;
+                        }
 
-                        return _config.ForceRefreshIgnoreExisting || !(hasVideo || hasAudio) || HasInvalidCache(item) || StrmMediaInfoService.HasMissingLocalLyrics(item, mediaStreams) || NeedsAudioMetadataRefresh(item);
+                        bool hasUsableStreams = StrmMediaInfoService.HasUsableMediaStreamsForItem(item, mediaStreams);
+
+                        return _config.ForceRefreshIgnoreExisting || !hasUsableStreams || HasInvalidCache(item) || StrmMediaInfoService.HasMissingLocalLyrics(item, mediaStreams) || NeedsAudioMetadataRefresh(item);
                     }
                     catch (OperationCanceledException)
                     {
@@ -236,7 +574,7 @@ namespace StrmTool
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "Error checking media streams for {Name}", item.Name);
-                        return true;
+                        return false;
                     }
                 }, cancellationToken);
 
@@ -266,101 +604,174 @@ namespace StrmTool
 
         private async Task ProcessStrmFiles(List<BaseItem> strmItems, IProgress<double> progress, CancellationToken cancellationToken)
         {
-            int succeeded = await ProcessStrmItemsAsync(strmItems, ProcessSingleItemAsync, progress, cancellationToken);
+            var stats = new ExtractionRunStats();
+            int succeeded = await ProcessStrmItemsAsync(
+                strmItems,
+                (item, ct) => ProcessSingleItemAsync(item, stats, ct),
+                progress,
+                cancellationToken);
 
-            _logger.LogInformation("Task complete. {Succeeded}/{Total} strm files now have media info.",
-                succeeded, strmItems.Count);
+            _logger.LogInformation(
+                "Task complete. {Succeeded}/{Total} succeeded (CacheHit={CacheHits}, CacheRebuilt={CacheRebuilt}, ProbeSucceeded={ProbeSucceeded}, ProbeFailed={ProbeFailed}, CacheWriteFailed={CacheWriteFailed}, ReadFailed={ReadFailed}, SaveFailed={SaveFailed}).",
+                succeeded,
+                strmItems.Count,
+                stats.CacheHits,
+                stats.CacheRebuilt,
+                stats.ProbeSucceeded,
+                stats.ProbeFailed,
+                stats.CacheWriteFailed,
+                stats.ReadFailed,
+                stats.SaveFailed);
         }
 
         /// <summary>
-        /// 核心处理逻辑：从缓存加载或探测媒体流
+        /// 核心处理逻辑：从缓存加载、本地重建已隔离/纯元数据缓存或探测媒体流
         /// </summary>
-        private async Task<(List<MediaStream> before, List<MediaStream> after, bool probed)> ProcessItemCoreAsync(
+        private async Task<ProcessItemResult> ProcessItemCoreAsync(
             BaseItem item,
             string logPrefix,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            List<MediaStream> preloadedBeforeStreams = null)
         {
-            var beforeStreams = _mediaInfoService.GetItemMediaStreams(item);
-            _logger.LogDebug("{Prefix} - Before: {Count} streams", logPrefix, beforeStreams.Count);
-
-            // 首先尝试从缓存加载
-            bool loadedFromCache = await TryLoadFromCacheAsync(item, cancellationToken).ConfigureAwait(false);
-
-            if (!loadedFromCache)
+            var beforeStreams = preloadedBeforeStreams;
+            if (beforeStreams == null && !_mediaInfoService.TryGetItemMediaStreams(item, out beforeStreams))
             {
-                // 缓存未命中，执行探测并保存到缓存
-                await ProbeAndCacheAsync(item, cancellationToken).ConfigureAwait(false);
+                _logger.LogWarning("{Prefix} - {Name}: Failed to read existing media streams, aborting", logPrefix, item.Name);
+                return new ProcessItemResult(
+                    ExtractItemOutcome.ReadFailed,
+                    new List<MediaStream>(),
+                    new List<MediaStream>(),
+                    Probed: false,
+                    CacheWriteFailed: false);
             }
 
-            // 新探测结果已直接持久化；仅缓存命中时补回缺失元数据。
-            if (loadedFromCache)
-                await RestoreMetadataFromCacheAsync(item, logPrefix, cancellationToken).ConfigureAwait(false);
+            _logger.LogDebug("{Prefix} - Before: {Count} streams", logPrefix, beforeStreams.Count);
+
+            var cacheRead = new CacheReadResult(CacheReadStatus.Missing, null);
+            if (_config.EnableMediaInfoCache && !_config.ForceRefreshIgnoreCache)
+            {
+                cacheRead = await _mediaCache.ReadFullCacheAsync(item.Path, cancellationToken).ConfigureAwait(false);
+                if (cacheRead.Status == CacheReadStatus.ReadFailed)
+                {
+                    _logger.LogWarning("{Prefix} - {Name}: Transient cache read failure, skipping to preserve existing cache",
+                        logPrefix, item.Name);
+                    return new ProcessItemResult(
+                        ExtractItemOutcome.ReadFailed,
+                        beforeStreams,
+                        beforeStreams,
+                        Probed: false,
+                        CacheWriteFailed: false);
+                }
+
+                // 首先尝试从有效缓存加载
+                if (cacheRead.IsValid)
+                {
+                    var loadOutcome = await TryLoadFromCacheAsync(
+                        item, cacheRead.Data, beforeStreams, logPrefix, cancellationToken).ConfigureAwait(false);
+                    if (loadOutcome == CacheLoadOutcome.Loaded)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var afterCacheStreams = _mediaInfoService.GetItemMediaStreams(item);
+                        return new ProcessItemResult(
+                            ExtractItemOutcome.CacheHit,
+                            beforeStreams,
+                            afterCacheStreams,
+                            Probed: false,
+                            CacheWriteFailed: false);
+                    }
+
+                    if (loadOutcome == CacheLoadOutcome.SaveFailed)
+                    {
+                        return new ProcessItemResult(
+                            ExtractItemOutcome.SaveFailed,
+                            beforeStreams,
+                            beforeStreams,
+                            Probed: false,
+                            CacheWriteFailed: false);
+                    }
+                }
+            }
+
+            // 坏缓存已隔离或有效纯元数据缓存缺少可用流且库内已有完整信息时，优先本地导出重建，避免不必要的远程探测
+            var (rebuiltLocally, localWriteFailed) = await TryRebuildCacheLocallyAsync(
+                item, beforeStreams, cacheRead, logPrefix, cancellationToken).ConfigureAwait(false);
+            if (rebuiltLocally)
+            {
+                return new ProcessItemResult(
+                    ExtractItemOutcome.CacheRebuiltLocally,
+                    beforeStreams,
+                    beforeStreams,
+                    Probed: false,
+                    CacheWriteFailed: false);
+            }
+
+            if (localWriteFailed)
+            {
+                return new ProcessItemResult(
+                    ExtractItemOutcome.CacheWriteFailed,
+                    beforeStreams,
+                    beforeStreams,
+                    Probed: false,
+                    CacheWriteFailed: true);
+            }
+
+            // 缓存未命中，执行探测并保存到缓存
+            var (probeResult, probeCacheWriteFailed) = await ProbeAndCacheAsync(
+                item, cancellationToken).ConfigureAwait(false);
 
             cancellationToken.ThrowIfCancellationRequested();
             var afterStreams = _mediaInfoService.GetItemMediaStreams(item);
-            return (beforeStreams, afterStreams, !loadedFromCache);
+            var outcome = probeResult.Success ? ExtractItemOutcome.ProbeSucceeded : ExtractItemOutcome.ProbeFailed;
+
+            return new ProcessItemResult(
+                outcome,
+                beforeStreams,
+                afterStreams,
+                Probed: true,
+                CacheWriteFailed: probeCacheWriteFailed);
         }
 
-        /// <summary>
-        /// 缓存命中后从缓存回写仍缺失的 Size 等元数据并持久化。
-        /// 与 ItemUpdateListener 的恢复逻辑一致：仅在字段缺失或被重置时修改，
-        /// UpdateToRepositoryAsync 触发的 ItemUpdated 事件会被监听器判定为无需恢复，不会循环。
-        /// </summary>
-        private async Task RestoreMetadataFromCacheAsync(BaseItem item, string logPrefix, CancellationToken cancellationToken)
+        private Task<bool> ProcessSingleItemAsync(BaseItem item, CancellationToken cancellationToken)
         {
-            if (!_config.EnableMediaInfoCache || _config.ForceRefreshIgnoreCache)
-            {
-                return;
-            }
-
-            var cacheData = await _mediaCache.GetFullCacheAsync(item.Path, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-            if (cacheData == null || !StrmMediaInfoService.NeedsRestore(item, cacheData, _libraryManager))
-            {
-                return;
-            }
-
-            if (await StrmMediaInfoService.RestoreMetadataFromCacheAsync(
-                    item, cacheData, _libraryManager, cancellationToken, _logger).ConfigureAwait(false))
-            {
-                _logger.LogInformation("{Prefix} - Restored metadata for {Name} (Size={Size})", logPrefix, item.Name, cacheData.Size);
-            }
+            return ProcessSingleItemAsync(item, stats: null, cancellationToken);
         }
 
-        private async Task<bool> ProcessSingleItemAsync(BaseItem item, CancellationToken cancellationToken)
+        private async Task<bool> ProcessSingleItemAsync(BaseItem item, ExtractionRunStats stats, CancellationToken cancellationToken)
         {
             _logger.LogDebug("Processing {Name}", item.Name);
 
-            var (beforeStreams, afterStreams, probed) = await ProcessItemCoreAsync(
+            var result = await ProcessItemCoreAsync(
                 item,
                 "StrmTool",
                 cancellationToken).ConfigureAwait(false);
+            stats?.Record(result);
 
-            // 仅在实际发起远程探测后按 RefreshDelayMs 限速（缓存命中不延迟），
+            // 仅在实际发起远程探测后按 RefreshDelayMs 限速（缓存命中/本地重建不延迟），
             // 避免并发 worker 对远程媒体服务器造成瞬时探测风暴
-            if (probed && _config.RefreshDelayMs > 0)
+            if (result.Probed && _config.RefreshDelayMs > 0)
             {
                 await Task.Delay(_config.RefreshDelayMs, cancellationToken).ConfigureAwait(false);
             }
 
-            bool hasVideo = afterStreams.Any(s => s.Type == MediaStreamType.Video);
-            bool hasAudio = afterStreams.Any(s => s.Type == MediaStreamType.Audio);
+            bool hasVideo = result.AfterStreams.Any(s => s.Type == MediaStreamType.Video);
+            bool hasAudio = result.AfterStreams.Any(s => s.Type == MediaStreamType.Audio);
 
             _logger.LogInformation(
-                "{Name}: Probe done. Streams {Before}→{After}. Video:{Video}, Audio:{Audio}",
+                "{Name}: {Outcome}. Streams {Before}→{After}. Video:{Video}, Audio:{Audio}",
                 item.Name,
-                beforeStreams.Count,
-                afterStreams.Count,
+                result.Outcome,
+                result.BeforeStreams.Count,
+                result.AfterStreams.Count,
                 hasVideo,
                 hasAudio
             );
 
-            if (!(hasVideo || hasAudio))
+            if (!result.Succeeded)
             {
-                _logger.LogWarning("{Name} may still lack media stream info", item.Name);
+                _logger.LogWarning("{Name}: Extraction did not succeed ({Outcome})", item.Name, result.Outcome);
             }
 
-            return hasVideo || hasAudio;
+            return result.Succeeded;
         }
 
         public async Task ExtractSingleItemAsync(BaseItem item, CancellationToken cancellationToken)
@@ -373,29 +784,35 @@ namespace StrmTool
             {
                 _logger.LogDebug("Auto-extracting media info for STRM file: {Name}", fileName);
 
-                var beforeStreams = _mediaInfoService.GetItemMediaStreams(item);
+                if (!_mediaInfoService.TryGetItemMediaStreams(item, out var beforeStreams))
+                {
+                    _logger.LogWarning("Skipping auto-extract for {Name}: failed to read existing media streams", fileName);
+                    return;
+                }
+
                 _logger.LogDebug("Before: {Count} streams", beforeStreams.Count);
 
-                bool hasVideo = beforeStreams.Any(s => s.Type == MediaStreamType.Video);
-                bool hasAudio = beforeStreams.Any(s => s.Type == MediaStreamType.Audio);
+                bool hasUsableStreams = StrmMediaInfoService.HasUsableMediaStreamsForItem(item, beforeStreams);
 
-                if (!_config.ForceRefreshIgnoreExisting && (hasVideo || hasAudio) && !HasInvalidCache(item) && !StrmMediaInfoService.HasMissingLocalLyrics(item, beforeStreams) && !NeedsAudioMetadataRefresh(item, checkParentAlbum: true))
+                if (!_config.ForceRefreshIgnoreExisting && hasUsableStreams && !HasInvalidCache(item) && !StrmMediaInfoService.HasMissingLocalLyrics(item, beforeStreams) && !NeedsAudioMetadataRefresh(item, checkParentAlbum: true))
                 {
                     _logger.LogInformation("{Name} already has media stream info, skipping", fileName);
                     return;
                 }
 
-                // 使用提取的通用方法处理缓存和探测
-                var (_, afterStreams, _) = await ProcessItemCoreAsync(
+                // 缓存加载复用已读取的库流快照；远程探测完成后会重新读取最新媒体流
+                var result = await ProcessItemCoreAsync(
                     item,
                     "Auto-extract",
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    beforeStreams).ConfigureAwait(false);
 
                 _logger.LogInformation(
-                    "Auto-extract complete for {Name}. Streams {Before}→{After}",
+                    "Auto-extract complete for {Name} ({Outcome}). Streams {Before}→{After}",
                     fileName,
+                    result.Outcome,
                     beforeStreams.Count,
-                    afterStreams.Count
+                    result.AfterStreams.Count
                 );
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

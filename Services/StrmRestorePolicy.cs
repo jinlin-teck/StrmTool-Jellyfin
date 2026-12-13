@@ -23,14 +23,20 @@ namespace StrmTool
             }
 
             return IsSizeReset(item, cacheData)
-                || (cacheData.RunTimeTicks.HasValue && !item.RunTimeTicks.HasValue)
-                || (!string.IsNullOrEmpty(cacheData.Container) && string.IsNullOrEmpty(item.Container))
+                || (cacheData.RunTimeTicks.GetValueOrDefault() > 0 && item.RunTimeTicks.GetValueOrDefault() <= 0)
+                || (!IsContainerMissingOrPlaceholder(cacheData.Container) && IsContainerMissingOrPlaceholder(item.Container))
                 || (cacheData.Width > 0 && item.Width <= 0)
                 || (cacheData.Height > 0 && item.Height <= 0)
                 || (cacheData.TotalBitrate > 0 && item.TotalBitrate.GetValueOrDefault() <= 0)
                 || LocalLyricLocator.NeedsLyricMetadataRestore(item, cacheData)
                 || AudioMetadataHelper.NeedsAudioMetadataRestore(item, cacheData, libraryManager)
                 || NeedsShortcutRestore(item);
+        }
+
+        private static bool IsContainerMissingOrPlaceholder(string container)
+        {
+            return string.IsNullOrWhiteSpace(container) ||
+                   string.Equals(container, "strm", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -136,13 +142,13 @@ namespace StrmTool
                 changed = true;
             }
 
-            if (cacheData.RunTimeTicks.HasValue && !item.RunTimeTicks.HasValue)
+            if (cacheData.RunTimeTicks.GetValueOrDefault() > 0 && item.RunTimeTicks.GetValueOrDefault() <= 0)
             {
                 item.RunTimeTicks = cacheData.RunTimeTicks;
                 changed = true;
             }
 
-            if (!string.IsNullOrEmpty(cacheData.Container) && string.IsNullOrEmpty(item.Container))
+            if (!IsContainerMissingOrPlaceholder(cacheData.Container) && IsContainerMissingOrPlaceholder(item.Container))
             {
                 item.Container = cacheData.Container;
                 changed = true;

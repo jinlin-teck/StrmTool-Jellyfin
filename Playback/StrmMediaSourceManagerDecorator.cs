@@ -42,6 +42,13 @@ namespace StrmTool
 
         private readonly record struct TargetEntry(DateTime LastWriteTimeUtc, long Length, string Target);
 
+        private enum StrmReadStatus
+        {
+            Resolved,
+            EmptyOrUnsafe,
+            Unavailable
+        }
+
         public void AddParts(IEnumerable<IMediaSourceProvider> providers)
         {
             _inner.AddParts(providers);
@@ -81,14 +88,14 @@ namespace StrmTool
                 effectiveAllowProbe,
                 enablePathSubstitution,
                 cancellationToken).ConfigureAwait(false);
-            RewriteStrmMediaSources(item, sources);
+            RewriteStrmMediaSources(item, sources, forceRefresh: true);
             return sources;
         }
 
         public IReadOnlyList<MediaSourceInfo> GetStaticMediaSources(BaseItem item, bool enablePathSubstitution, User user = null)
         {
             var sources = _inner.GetStaticMediaSources(item, enablePathSubstitution, user);
-            RewriteStrmMediaSources(item, sources);
+            RewriteStrmMediaSources(item, sources, forceRefresh: false);
             return sources;
         }
 
@@ -107,7 +114,7 @@ namespace StrmTool
                 cancellationToken).ConfigureAwait(false);
             if (source != null)
             {
-                RewriteStrmMediaSource(item, source);
+                RewriteStrmMediaSource(item, source, forceRefresh: true);
             }
 
             return source;
@@ -202,7 +209,7 @@ namespace StrmTool
                 return allowMediaProbe;
             }
 
-            if (string.IsNullOrWhiteSpace(ResolveStrmTargetPath(item)))
+            if (string.IsNullOrWhiteSpace(ResolveStrmTargetPath(item, forceRefresh: true)))
             {
                 return true;
             }
@@ -210,7 +217,7 @@ namespace StrmTool
             try
             {
                 var streams = _inner.GetMediaStreams(item.Id);
-                if (streams != null && streams.Any(s => s.Type == MediaStreamType.Audio))
+                if (StrmMediaInfoService.HasUsableMediaStreamsForItem(item, streams))
                 {
                     return false;
                 }
@@ -223,7 +230,7 @@ namespace StrmTool
             return true;
         }
 
-        internal void RewriteStrmMediaSources(BaseItem item, IReadOnlyList<MediaSourceInfo> sources)
+        internal void RewriteStrmMediaSources(BaseItem item, IReadOnlyList<MediaSourceInfo> sources, bool forceRefresh = false)
         {
             if (item == null || sources == null || sources.Count == 0)
             {
@@ -232,28 +239,46 @@ namespace StrmTool
 
             foreach (var source in sources)
             {
-                RewriteStrmMediaSource(item, source);
+                RewriteStrmMediaSource(item, source, forceRefresh);
             }
         }
 
-        internal void RewriteStrmMediaSource(BaseItem item, MediaSourceInfo source)
+        internal void RewriteStrmMediaSource(BaseItem item, MediaSourceInfo source, bool forceRefresh = false)
         {
             if (item == null || source == null)
             {
                 return;
             }
 
-            if (source.Type == MediaSourceType.Placeholder || !string.IsNullOrEmpty(source.LiveStreamId))
+            if (source.Type != MediaSourceType.Default || !string.IsNullOrEmpty(source.LiveStreamId))
             {
                 return;
             }
 
-            if (!StrmMediaInfoService.IsStrmFile(item.Path) || !StrmMediaInfoService.IsStrmFile(source.Path))
+            if (!StrmMediaInfoService.IsStrmFile(item.Path))
             {
                 return;
             }
 
-            var targetPath = ResolveStrmTargetPath(item);
+            if (!IsTargetableItemMediaSource(item, source, out bool matchedViaShortcut))
+            {
+                return;
+            }
+
+            var (status, targetPath) = ResolveStrmTargetWithStatus(item, forceRefresh);
+            if (status == StrmReadStatus.EmptyOrUnsafe)
+            {
+                if (matchedViaShortcut)
+                {
+                    source.Path = item.Path;
+                    source.Protocol = MediaProtocol.File;
+                    source.IsRemote = false;
+                    source.SupportsDirectStream = false;
+                }
+
+                return;
+            }
+
             if (string.IsNullOrWhiteSpace(targetPath))
             {
                 return;
@@ -283,7 +308,7 @@ namespace StrmTool
                 !source.DefaultAudioStreamIndex.HasValue &&
                 source.MediaStreams != null)
             {
-                var audioStream = source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Audio);
+                var audioStream = source.MediaStreams.FirstOrDefault(s => s != null && !s.IsExternal && s.Type == MediaStreamType.Audio);
                 if (audioStream != null)
                 {
                     source.DefaultAudioStreamIndex = audioStream.Index;
@@ -291,45 +316,108 @@ namespace StrmTool
             }
         }
 
-        internal string ResolveStrmTargetPath(BaseItem item)
+        /// <summary>
+        /// 仅匹配当前条目自身的原始媒体源（原始 .strm 路径、与当前条目 Id 对应的默认主源，或与 ShortcutPath 匹配的源），
+        /// 防止误改多版本其他条目、直播源或第三方媒体源。
+        /// </summary>
+        private static bool IsTargetableItemMediaSource(BaseItem item, MediaSourceInfo source, out bool matchedViaResolvedPath)
+        {
+            matchedViaResolvedPath = false;
+
+            bool hasItemId = item.Id != Guid.Empty;
+            bool hasSourceId = !string.IsNullOrWhiteSpace(source.Id);
+            bool idMatchesItem = hasItemId && hasSourceId &&
+                                 string.Equals(source.Id, item.Id.ToString("N"), StringComparison.OrdinalIgnoreCase);
+
+            if (hasItemId && hasSourceId && !idMatchesItem)
+            {
+                return false;
+            }
+
+            if (StrmMediaInfoService.IsStrmFile(source.Path))
+            {
+                return string.Equals(source.Path.Trim(), item.Path.Trim(), StrmPathHelper.PathComparison);
+            }
+
+            if (idMatchesItem)
+            {
+                matchedViaResolvedPath = true;
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.ShortcutPath) &&
+                !string.IsNullOrWhiteSpace(source.Path) &&
+                string.Equals(source.Path.Trim(), item.ShortcutPath.Trim(), StrmPathHelper.PathComparison))
+            {
+                matchedViaResolvedPath = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        internal string ResolveStrmTargetPath(BaseItem item, bool forceRefresh = false)
+        {
+            return ResolveStrmTargetWithStatus(item, forceRefresh).Target;
+        }
+
+        private (StrmReadStatus Status, string Target) ResolveStrmTargetWithStatus(BaseItem item, bool forceRefresh)
         {
             if (item == null || !StrmMediaInfoService.IsStrmFile(item.Path))
             {
-                return string.Empty;
+                return (StrmReadStatus.Unavailable, string.Empty);
             }
 
-            // 热路径优先使用内存中的 ShortcutPath，避免每次获取 MediaSources 或渲染列表时同步读盘。
-            if (!string.IsNullOrWhiteSpace(item.ShortcutPath))
-            {
-                var shortcut = item.ShortcutPath.Trim();
-                if (!MediaInfoCache.ContainsPathTraversal(shortcut))
-                {
-                    return shortcut;
-                }
-
-                _logger?.LogWarning("Potential path traversal attack detected in ShortcutPath for: {Path}", item.Path);
-                return string.Empty;
-            }
-
-            var fromFile = ReadStrmTargetWithCache(item.Path);
-            if (!string.IsNullOrWhiteSpace(fromFile))
+            // 以 .strm 文件为权威来源并按 mtime+length 缓存，避免 ShortcutPath 掩盖远程链接更新；
+            // 起播路径传入 forceRefresh=true，避免同毫秒同长度替换命中旧缓存。
+            var (status, fromFile) = ReadStrmTargetWithCache(item.Path, forceRefresh);
+            if (status == StrmReadStatus.Resolved)
             {
                 if (_inner.GetPathProtocol(fromFile) != MediaProtocol.File)
                 {
                     item.IsShortcut = true;
                     item.ShortcutPath = fromFile;
                 }
+                else if (item.IsShortcut || !string.IsNullOrWhiteSpace(item.ShortcutPath))
+                {
+                    item.IsShortcut = false;
+                    item.ShortcutPath = null;
+                }
 
-                return fromFile;
+                return (StrmReadStatus.Resolved, fromFile);
             }
 
-            return string.Empty;
+            if (status == StrmReadStatus.EmptyOrUnsafe)
+            {
+                if (item.IsShortcut || !string.IsNullOrWhiteSpace(item.ShortcutPath))
+                {
+                    item.IsShortcut = false;
+                    item.ShortcutPath = null;
+                }
+
+                return (StrmReadStatus.EmptyOrUnsafe, string.Empty);
+            }
+
+            // 仅当 .strm 文件暂时不可用（缺失/瞬态读取异常）时，回退使用内存中的 ShortcutPath。
+            if (!string.IsNullOrWhiteSpace(item.ShortcutPath))
+            {
+                var shortcut = item.ShortcutPath.Trim();
+                if (!MediaInfoCache.ContainsPathTraversal(shortcut))
+                {
+                    return (StrmReadStatus.Resolved, shortcut);
+                }
+
+                _logger?.LogWarning("Potential path traversal attack detected in ShortcutPath for: {Path}", item.Path);
+            }
+
+            return (StrmReadStatus.Unavailable, string.Empty);
         }
 
         /// <summary>
-        /// 读取 STRM 目标并按文件最后写入时间/长度缓存，避免本地目标在每次取媒体源时重复读盘。
+        /// 读取 STRM 目标并按文件最后写入时间/长度缓存，避免每次取媒体源时重复读盘，
+        /// 同时在 .strm 文件发生变更时自动失效。
         /// </summary>
-        private string ReadStrmTargetWithCache(string strmPath)
+        private (StrmReadStatus Status, string Target) ReadStrmTargetWithCache(string strmPath, bool forceRefresh)
         {
             DateTime lastWriteTimeUtc;
             long length;
@@ -338,7 +426,8 @@ namespace StrmTool
                 var info = new FileInfo(strmPath);
                 if (!info.Exists)
                 {
-                    return StrmMediaInfoService.ReadStrmTargetPath(strmPath, _logger);
+                    _resolvedTargets.TryRemove(strmPath, out _);
+                    return (StrmReadStatus.Unavailable, string.Empty);
                 }
 
                 lastWriteTimeUtc = info.LastWriteTimeUtc;
@@ -346,23 +435,29 @@ namespace StrmTool
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
             {
-                return StrmMediaInfoService.ReadStrmTargetPath(strmPath, _logger);
+                return (StrmReadStatus.Unavailable, string.Empty);
             }
 
-            if (_resolvedTargets.TryGetValue(strmPath, out var cached) &&
+            if (length == 0)
+            {
+                _resolvedTargets.TryRemove(strmPath, out _);
+                return (StrmReadStatus.EmptyOrUnsafe, string.Empty);
+            }
+
+            if (!forceRefresh &&
+                _resolvedTargets.TryGetValue(strmPath, out var cached) &&
                 cached.LastWriteTimeUtc == lastWriteTimeUtc &&
                 cached.Length == length)
             {
-                return cached.Target;
+                return (StrmReadStatus.Resolved, cached.Target);
             }
 
-            var target = StrmMediaInfoService.ReadStrmTargetPath(strmPath, _logger);
-            if (string.IsNullOrWhiteSpace(target))
+            var (status, target) = ReadStrmFileTarget(strmPath);
+            if (status != StrmReadStatus.Resolved)
             {
-                // 空结果既可能是空文件，也可能是共享冲突/权限/网络盘瞬态读取失败。
-                // 失败结果若按当前 mtime+length 缓存，文件恢复可读后仍会命中空缓存，因此不缓存。
+                // 失败或空结果均不按当前 mtime+length 缓存，避免文件恢复可读后仍命中空缓存。
                 _resolvedTargets.TryRemove(strmPath, out _);
-                return string.Empty;
+                return (status, string.Empty);
             }
 
             if (_resolvedTargets.Count >= MaxCachedTargets)
@@ -371,7 +466,35 @@ namespace StrmTool
             }
 
             _resolvedTargets[strmPath] = new TargetEntry(lastWriteTimeUtc, length, target);
-            return target;
+            return (StrmReadStatus.Resolved, target);
+        }
+
+        private (StrmReadStatus Status, string Target) ReadStrmFileTarget(string strmPath)
+        {
+            try
+            {
+                foreach (var line in File.ReadLines(strmPath))
+                {
+                    var sourcePath = line.Trim();
+                    if (!string.IsNullOrWhiteSpace(sourcePath))
+                    {
+                        if (MediaInfoCache.ContainsPathTraversal(sourcePath))
+                        {
+                            _logger?.LogWarning("Potential path traversal attack detected in strm file: {Path}", strmPath);
+                            return (StrmReadStatus.EmptyOrUnsafe, string.Empty);
+                        }
+
+                        return (StrmReadStatus.Resolved, sourcePath);
+                    }
+                }
+
+                return (StrmReadStatus.EmptyOrUnsafe, string.Empty);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+            {
+                _logger?.LogWarning(ex, "Failed to read strm file: {Path}", strmPath);
+                return (StrmReadStatus.Unavailable, string.Empty);
+            }
         }
 
         internal static string InferContainerFromTargetPath(string targetPath)

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using MediaBrowser.Controller.Entities;
@@ -16,10 +17,18 @@ namespace StrmTool
     /// </summary>
     public class ItemUpdateListener : IDisposable
     {
+        // 有界恢复队列：防止大库刷新风暴时无界创建后台任务，超出后由恢复计划任务兜底。
+        private const int MaxPendingRestores = 2048;
+        private const int MaxRestoreWorkers = 8;
+
+        private readonly record struct RestoreWorkItem(Guid ItemId, string FileName, TaskCompletionSource<bool> Completion);
+
         private readonly ILogger _logger;
         private readonly ILibraryManager _libraryManager;
         private readonly MediaInfoCache _mediaCache;
         private readonly ConcurrentDictionary<Guid, TaskCompletionSource<bool>> _runningTasks;
+        private readonly Channel<RestoreWorkItem> _restoreQueue;
+        private readonly Task[] _workers;
         private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private volatile PluginConfiguration _config;
         private volatile bool _isDisposed = false;
@@ -36,9 +45,21 @@ namespace StrmTool
             _runningTasks = new ConcurrentDictionary<Guid, TaskCompletionSource<bool>>();
             _config = config;
 
+            _restoreQueue = Channel.CreateBounded<RestoreWorkItem>(new BoundedChannelOptions(MaxPendingRestores)
+            {
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleReader = false,
+                SingleWriter = false
+            });
+
+            int workerCount = Math.Clamp(config?.MaxConcurrentExtract ?? 5, 1, MaxRestoreWorkers);
+            _workers = Enumerable.Range(0, workerCount)
+                .Select(_ => Task.Run(ProcessQueueAsync))
+                .ToArray();
+
             // 订阅Item更新事件
             _libraryManager.ItemUpdated += OnItemUpdated;
-            _logger.LogInformation("Item update listener initialized");
+            _logger.LogInformation("Item update listener initialized (workers={Workers})", workerCount);
         }
 
         /// <summary>
@@ -90,21 +111,40 @@ namespace StrmTool
                     return;
                 }
 
-                try
-                {
-                    // 缓存校验涉及磁盘 I/O，挪到后台执行，避免阻塞 Jellyfin 库事件线程
-                    _ = Task.Run(() => EvaluateRestoreAsync(taskKey, fileName, completion));
-                }
-                catch
+                // 缓存校验涉及磁盘 I/O，统一入有界队列由固定 worker 处理，避免阻塞事件线程或无界并发
+                var workItem = new RestoreWorkItem(taskKey, fileName, completion);
+                if (!_restoreQueue.Writer.TryWrite(workItem))
                 {
                     _runningTasks.TryRemove(taskKey, out _);
                     completion.TrySetResult(true);
-                    throw;
+                    if (!_isDisposed)
+                    {
+                        _logger.LogWarning("Metadata restore queue is full ({Max}), skipping {Name}. Run the restore scheduled task if needed.",
+                            MaxPendingRestores, fileName);
+                    }
                 }
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error in OnItemUpdated handler");
+            }
+        }
+
+        private async Task ProcessQueueAsync()
+        {
+            try
+            {
+                await foreach (var workItem in _restoreQueue.Reader.ReadAllAsync(_disposeCts.Token).ConfigureAwait(false))
+                {
+                    await EvaluateRestoreAsync(workItem.ItemId, workItem.FileName, workItem.Completion).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unexpected error in item update restore worker");
             }
         }
 
@@ -232,16 +272,24 @@ namespace StrmTool
             {
             }
 
+            _restoreQueue.Writer.TryComplete();
             _disposeCts.Cancel();
 
-            // 等待真正的恢复操作完成（最多等待30秒）
+            // 清理尚未被 worker 取走的排队项，释放其完成信号与去重表记录
+            while (_restoreQueue.Reader.TryRead(out var dropped))
+            {
+                _runningTasks.TryRemove(dropped.ItemId, out _);
+                dropped.Completion.TrySetResult(true);
+            }
+
+            // 等待固定 worker 与正在执行的恢复操作完成（最多等待30秒）
             try
             {
-                var allTasks = _runningTasks.Values.Select(source => source.Task).ToArray();
-                if (allTasks.Length > 0 && !Task.WaitAll(allTasks, TimeSpan.FromSeconds(30)))
+                var workers = Task.WhenAll(_workers);
+                if (!workers.Wait(TimeSpan.FromSeconds(30)))
                 {
-                    _logger.LogWarning("Timeout waiting for {Count} background tasks to complete", allTasks.Length);
-                    _ = Task.WhenAll(allTasks).ContinueWith(_ => _disposeCts.Dispose(), TaskScheduler.Default);
+                    _logger.LogWarning("Timeout waiting for item update restore workers to stop");
+                    _ = workers.ContinueWith(_ => _disposeCts.Dispose(), TaskScheduler.Default);
                 }
                 else
                 {

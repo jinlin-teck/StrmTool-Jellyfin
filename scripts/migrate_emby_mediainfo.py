@@ -27,6 +27,7 @@ import codecs
 import contextlib
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -79,7 +80,10 @@ DOVI_COMPAT_RANGE_TYPES = {1: 5, 2: 7, 4: 6}
 NOTICE_AUDIO_TAGS_UNPROBED = "audio_tags_unprobed"
 NOTICE_AUDIO_TAGS_IGNORED = "audio_tags_ignored"
 
+INT32_MIN = -2_147_483_648
 INT32_MAX = 2_147_483_647
+INT64_MAX = 9_223_372_036_854_775_807
+SINGLE_MAX = 3.4028235e38
 MAX_NOTICE_SAMPLES = 5
 
 
@@ -346,6 +350,167 @@ ALLOWED_STREAM_KEYS: tuple[str, ...] = (
     "IsAnamorphic",
 )
 
+# 与 Jellyfin MediaBrowser.Model.Entities.MediaStream CLR 属性类型严格对齐，
+# 防止 Emby 源 JSON 中出现字符串数值/非标类型导致 System.Text.Json 反序列化失败。
+STREAM_INT32_KEYS: frozenset[str] = frozenset(
+    {
+        "DvVersionMajor",
+        "DvVersionMinor",
+        "DvProfile",
+        "DvLevel",
+        "RpuPresentFlag",
+        "ElPresentFlag",
+        "BlPresentFlag",
+        "DvBlSignalCompatibilityId",
+        "Rotation",
+        "VideoRange",
+        "VideoRangeType",
+        "AudioSpatialFormat",
+        "BitRate",
+        "BitDepth",
+        "RefFrames",
+        "PacketLength",
+        "Channels",
+        "SampleRate",
+        "Height",
+        "Width",
+        "Type",
+        "Index",
+        "Score",
+        "DeliveryMethod",
+    }
+)
+STREAM_SINGLE_KEYS: frozenset[str] = frozenset(
+    {
+        "AverageFrameRate",
+        "RealFrameRate",
+        "ReferenceFrameRate",
+    }
+)
+STREAM_DOUBLE_KEYS: frozenset[str] = frozenset({"Level"})
+STREAM_BOOL_KEYS: frozenset[str] = frozenset(
+    {
+        "Hdr10PlusPresentFlag",
+        "IsInterlaced",
+        "IsAVC",
+        "IsDefault",
+        "IsForced",
+        "IsHearingImpaired",
+        "IsOriginal",
+        "IsExternal",
+        "IsExternalUrl",
+        "IsTextSubtitleStream",
+        "SupportsExternalStream",
+        "IsAnamorphic",
+    }
+)
+STREAM_STRING_KEYS: frozenset[str] = frozenset(
+    set(ALLOWED_STREAM_KEYS)
+    - STREAM_INT32_KEYS
+    - STREAM_SINGLE_KEYS
+    - STREAM_DOUBLE_KEYS
+    - STREAM_BOOL_KEYS
+)
+
+
+def _normalize_int32(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if INT32_MIN <= val <= INT32_MAX else None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        parsed = int(val)
+        return parsed if INT32_MIN <= parsed <= INT32_MAX else None
+    if isinstance(val, str):
+        text = val.strip()
+        if not re.fullmatch(r"[+-]?[0-9]+", text):
+            return None
+        sign = -1 if text[0] == "-" else 1
+        digits = text.lstrip("+-").lstrip("0")
+        if not digits:
+            return 0
+        if len(digits) > len(str(INT32_MAX)):
+            return None
+        parsed = sign * int(digits)
+        return parsed if INT32_MIN <= parsed <= INT32_MAX else None
+    return None
+
+
+def _normalize_float(val: Any, single_precision: bool = False) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    parsed: float | None = None
+    if isinstance(val, (int, float)):
+        try:
+            parsed = float(val)
+        except OverflowError:
+            return None
+    elif isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+
+    if not math.isfinite(parsed):
+        return None
+    if single_precision and abs(parsed) > SINGLE_MAX:
+        return None
+    return parsed
+
+
+def _normalize_bool(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+        return None
+    if isinstance(val, str):
+        text = val.strip().lower()
+        if text in ("true", "1"):
+            return True
+        if text in ("false", "0"):
+            return False
+        return None
+    return None
+
+
+def _normalize_stream_string(val: Any) -> str | None:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return str(val) if math.isfinite(val) else None
+    return None
+
+
+def _normalize_stream_field(key: str, val: Any) -> Any:
+    if val is None:
+        return None
+    if key in STREAM_INT32_KEYS:
+        return _normalize_int32(val)
+    if key in STREAM_SINGLE_KEYS:
+        return _normalize_float(val, single_precision=True)
+    if key in STREAM_DOUBLE_KEYS:
+        return _normalize_float(val, single_precision=False)
+    if key in STREAM_BOOL_KEYS:
+        return _normalize_bool(val)
+    if key in STREAM_STRING_KEYS:
+        return _normalize_stream_string(val)
+    return None
+
 
 @dataclass
 class ConvertResult:
@@ -360,12 +525,17 @@ def safe_int(val: Any, default: int = 0) -> int:
     if isinstance(val, int) and not isinstance(val, bool):
         return val
     if isinstance(val, float):
-        return int(val)
+        return int(val) if math.isfinite(val) else default
     if isinstance(val, str):
-        try:
-            return int(val)
-        except ValueError:
+        text = val.strip()
+        if not re.fullmatch(r"[+-]?[0-9]+", text):
             return default
+        digits = text.lstrip("+-").lstrip("0")
+        if not digits:
+            return 0
+        if len(digits) > len(str(INT64_MAX)):
+            return default
+        return (-1 if text[0] == "-" else 1) * int(digits)
     return default
 
 
@@ -416,7 +586,7 @@ def convert_single_stream(raw: dict[str, Any], has_video: bool) -> dict[str, Any
         if codec_name in {"text", "lrc", "elrc", "txt"} or path_ext in {".lrc", ".elrc", ".txt"}:
             return None
 
-    is_external = bool(raw.get("IsExternal", False))
+    is_external = _normalize_bool(raw.get("IsExternal")) is True
     external_url = False
     if is_external and stream_type == 2:
         sub_path = raw.get("Path")
@@ -435,17 +605,17 @@ def convert_single_stream(raw: dict[str, Any], has_video: bool) -> dict[str, Any
     else:
         s.pop("DeliveryMethod", None)
     s["Type"] = stream_type
-    s["IsInterlaced"] = bool(s.get("IsInterlaced", False))
-    s["IsDefault"] = bool(s.get("IsDefault", False))
-    s["IsForced"] = bool(s.get("IsForced", False))
-    s["IsHearingImpaired"] = bool(s.get("IsHearingImpaired", False))
-    s["IsOriginal"] = bool(s.get("IsOriginal", False))
+    s["IsInterlaced"] = _normalize_bool(s.get("IsInterlaced")) is True
+    s["IsDefault"] = _normalize_bool(s.get("IsDefault")) is True
+    s["IsForced"] = _normalize_bool(s.get("IsForced")) is True
+    s["IsHearingImpaired"] = _normalize_bool(s.get("IsHearingImpaired")) is True
+    s["IsOriginal"] = _normalize_bool(s.get("IsOriginal")) is True
     s["IsExternal"] = is_external
     if external_url:
         s["IsExternalUrl"] = True
-    s["IsTextSubtitleStream"] = bool(s.get("IsTextSubtitleStream", False))
+    s["IsTextSubtitleStream"] = _normalize_bool(s.get("IsTextSubtitleStream")) is True
     # 内封流 SupportsExternalStream 在 Jellyfin 缓存中为 false，外挂文本字幕保持 true
-    s["SupportsExternalStream"] = bool(s.get("SupportsExternalStream", False)) if is_external else False
+    s["SupportsExternalStream"] = (_normalize_bool(s.get("SupportsExternalStream")) is True) if is_external else False
 
     # Video 范围与 HDR / 杜比视界映射
     if stream_type == 1:
@@ -511,18 +681,23 @@ def convert_single_stream(raw: dict[str, Any], has_video: bool) -> dict[str, Any
         s["AudioSpatialFormat"] = 0
 
     # ReferenceFrameRate 补齐
-    if "ReferenceFrameRate" not in s:
-        if s.get("AverageFrameRate") is not None:
-            s["ReferenceFrameRate"] = s["AverageFrameRate"]
-        elif s.get("RealFrameRate") is not None:
-            s["ReferenceFrameRate"] = s["RealFrameRate"]
+    if _normalize_float(s.get("ReferenceFrameRate"), single_precision=True) is None:
+        avg_fps = _normalize_float(s.get("AverageFrameRate"), single_precision=True)
+        real_fps = _normalize_float(s.get("RealFrameRate"), single_precision=True)
+        if avg_fps is not None:
+            s["ReferenceFrameRate"] = avg_fps
+        elif real_fps is not None:
+            s["ReferenceFrameRate"] = real_fps
 
-    # 仅保留 Jellyfin MediaStream 标准字段并过滤 null
+    # 仅保留 Jellyfin MediaStream 标准字段，按 CLR 类型规范化并过滤 null/非法值
     cleaned: dict[str, Any] = {}
     for key in ALLOWED_STREAM_KEYS:
-        val = s.get(key)
-        if val is not None:
-            cleaned[key] = val
+        normalized = _normalize_stream_field(key, s.get(key))
+        if normalized is not None:
+            cleaned[key] = normalized
+
+    if "Index" not in cleaned:
+        cleaned["Index"] = 0
 
     return cleaned
 
@@ -600,15 +775,36 @@ def build_jellyfin_cache_payload(
                 )
                 break
 
-    # 对齐 StrmMediaInfoService.MergeExternalStreams：外挂流 / 歌词流 Index 排在内封流之后
-    internal_indices = [
-        safe_int(st.get("Index"), 0)
-        for st in converted_streams
+    # 对齐 StrmMediaInfoService.MergeExternalStreams：外挂流 / 歌词流 Index 排在内封流之后。
+    # 内封索引为负数、重复或无法安全追加外挂流时，统一压缩为从 0 开始的连续索引。
+    internal_streams = [
+        st for st in converted_streams
         if not st.get("IsExternal", False) and st.get("Type") != 5
     ]
-    next_ext_idx = (max(internal_indices) if internal_indices else -1) + 1
-    for st in converted_streams:
-        if st.get("IsExternal", False) or st.get("Type") == 5:
+    external_streams = [
+        st for st in converted_streams
+        if st.get("IsExternal", False) or st.get("Type") == 5
+    ]
+    internal_indices = [safe_int(st.get("Index"), 0) for st in internal_streams]
+    max_internal = max(internal_indices) if internal_indices else -1
+    reindex_internal = (
+        any(index < 0 for index in internal_indices)
+        or len(set(internal_indices)) != len(internal_indices)
+        or max_internal + len(external_streams) > INT32_MAX
+    )
+    if reindex_internal:
+        if len(internal_streams) > INT32_MAX + 1:
+            return None, "too many internal streams for Int32 indices"
+        for idx, st in enumerate(internal_streams):
+            st["Index"] = idx
+        next_ext_idx = len(internal_streams)
+    else:
+        next_ext_idx = max_internal + 1
+
+    if external_streams:
+        if next_ext_idx + len(external_streams) - 1 > INT32_MAX:
+            return None, "too many media streams for Int32 indices"
+        for st in external_streams:
             st["Index"] = next_ext_idx
             next_ext_idx += 1
 
@@ -625,11 +821,11 @@ def build_jellyfin_cache_payload(
                 width = w
                 height = h
 
-    size = safe_int(msi.get("Size"), 0)
+    size = min(INT64_MAX, max(0, safe_int(msi.get("Size"), 0)))
     runtime_ticks = msi.get("RunTimeTicks")
-    container = msi.get("Container")
+    container = _normalize_stream_string(msi.get("Container"))
     raw_bitrate = safe_int(msi.get("Bitrate"), 0)
-    total_bitrate = min(2147483647, max(0, raw_bitrate))
+    total_bitrate = min(INT32_MAX, max(0, raw_bitrate))
 
     now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -642,10 +838,10 @@ def build_jellyfin_cache_payload(
     }
     if runtime_ticks is not None:
         parsed_ticks = safe_int(runtime_ticks, 0)
-        if parsed_ticks > 0:
+        if 0 < parsed_ticks <= INT64_MAX:
             payload["runTimeTicks"] = parsed_ticks
     if container:
-        payload["container"] = str(container)
+        payload["container"] = container
     payload["width"] = width
     payload["height"] = height
     payload["totalBitrate"] = total_bitrate
@@ -663,7 +859,7 @@ def write_json_atomically(target_path: str, payload: dict[str, Any], overwrite: 
     try:
         if target_dir:
             os.makedirs(target_dir, exist_ok=True)
-        content = json.dumps(payload, ensure_ascii=False, indent=2)
+        content = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
         with open(temp_path, "x", encoding="utf-8") as f:
             f.write(content)
         if overwrite:
@@ -723,9 +919,12 @@ def process_mediainfo_file(
     if not os.path.isfile(strm_path):
         return ConvertResult("error", source_json_path, target_json_path, "corresponding .strm file not found")
 
+    def _reject_json_constant(token: str) -> Any:
+        raise ValueError(f"invalid JSON constant: {token}")
+
     try:
         with open(source_json_path, encoding="utf-8-sig") as f:
-            emby_data = json.load(f)
+            emby_data = json.load(f, parse_constant=_reject_json_constant)
     except Exception as ex:
         return ConvertResult("error", source_json_path, target_json_path, f"JSON read error: {ex}")
 

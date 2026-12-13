@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -11,11 +12,29 @@ using MediaBrowser.Model.Entities;
 
 namespace StrmTool
 {
+    public enum CacheReadStatus
+    {
+        Missing,
+        Valid,
+        Invalid,
+        ReadFailed
+    }
+
+    public readonly record struct CacheReadResult(CacheReadStatus Status, MediaInfoCacheData Data)
+    {
+        public bool IsValid => Status == CacheReadStatus.Valid && Data != null;
+    }
+
     public class MediaInfoCache
     {
         private readonly ILogger _logger;
         private const string CacheFileSuffix = ".strmtool.json";
         private const int MaxQuarantineBackups = 5;
+        private const int MaxTrackedQuarantinedPaths = 4096;
+
+        // 记录已隔离待重建的缓存路径，供后台监听器隔离后提取任务识别重建。
+        private static readonly ConcurrentDictionary<string, byte> QuarantinedCachePaths =
+            new ConcurrentDictionary<string, byte>(StrmPathHelper.PathComparer);
 
         // 有界分片锁：所有实例共用，覆盖读取、隔离和写入的整个事务。
         private static readonly SemaphoreSlim[] CacheLocks = Enumerable.Range(0, 64)
@@ -108,6 +127,44 @@ namespace StrmTool
         }
 
         /// <summary>
+        /// 检查该条目的坏缓存是否已被隔离且尚未重建（缓存缺失但存在插件隔离记录或隔离备份）。
+        /// </summary>
+        public bool HasPendingCacheRebuild(string strmPath)
+        {
+            if (string.IsNullOrWhiteSpace(strmPath))
+            {
+                return false;
+            }
+
+            var cachePath = GetCachePath(strmPath);
+            if (string.IsNullOrWhiteSpace(cachePath) || File.Exists(cachePath))
+            {
+                return false;
+            }
+
+            var fullCachePath = Path.GetFullPath(cachePath);
+            if (QuarantinedCachePaths.ContainsKey(fullCachePath))
+            {
+                return true;
+            }
+
+            if (File.Exists(cachePath + ".bak"))
+            {
+                return true;
+            }
+
+            for (int i = 1; i <= MaxQuarantineBackups; i++)
+            {
+                if (File.Exists(cachePath + "." + i + ".bak"))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// 验证缓存路径并返回（通用验证方法）
         /// </summary>
         private (bool valid, string cachePath) ValidateCachePath(string strmPath)
@@ -174,6 +231,7 @@ namespace StrmTool
                 }
 
                 File.Move(cachePath, backupPath);
+                MarkCacheQuarantined(cachePath);
                 PruneQuarantineBackups(cachePath);
                 _logger.LogWarning("Invalid media info cache ({Reason}): {Path} moved to {Backup}", reason, cachePath, backupPath);
             }
@@ -183,20 +241,76 @@ namespace StrmTool
             }
         }
 
+        private static void MarkCacheQuarantined(string cachePath)
+        {
+            var fullPath = Path.GetFullPath(cachePath);
+            if (QuarantinedCachePaths.Count >= MaxTrackedQuarantinedPaths && !QuarantinedCachePaths.ContainsKey(fullPath))
+            {
+                QuarantinedCachePaths.Clear();
+            }
+
+            QuarantinedCachePaths[fullPath] = 0;
+        }
+
         /// <summary>
-        /// 只保留最近若干份隔离备份，避免坏缓存反复生成导致 .bak 无限堆积。
+        /// 仅匹配插件自身生成的隔离备份命名：{cacheFileName}.bak 或 {cacheFileName}.{正整数}.bak。
+        /// 避免通配符误删用户手工备份（如 .manual.bak）或受文件名中 */? 字符影响。
+        /// </summary>
+        internal static bool IsPluginQuarantineBackup(string filePath, string cacheFileName)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(cacheFileName))
+            {
+                return false;
+            }
+
+            var candidateName = Path.GetFileName(filePath);
+            if (string.Equals(candidateName, cacheFileName + ".bak", StrmPathHelper.PathComparison))
+            {
+                return true;
+            }
+
+            var prefix = cacheFileName + ".";
+            const string suffix = ".bak";
+            if (candidateName.Length <= prefix.Length + suffix.Length ||
+                !candidateName.StartsWith(prefix, StrmPathHelper.PathComparison) ||
+                !candidateName.EndsWith(suffix, StrmPathHelper.PathComparison))
+            {
+                return false;
+            }
+
+            var numberPart = candidateName.AsSpan(prefix.Length, candidateName.Length - prefix.Length - suffix.Length);
+            if (numberPart.Length == 0 || numberPart[0] < '1' || numberPart[0] > '9')
+            {
+                return false;
+            }
+
+            for (int i = 1; i < numberPart.Length; i++)
+            {
+                if (numberPart[i] < '0' || numberPart[i] > '9')
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 只保留最近若干份插件隔离备份，避免坏缓存反复生成导致 .bak 无限堆积。
         /// </summary>
         private void PruneQuarantineBackups(string cachePath)
         {
             try
             {
                 var directory = Path.GetDirectoryName(cachePath);
-                if (string.IsNullOrWhiteSpace(directory))
+                var cacheFileName = Path.GetFileName(cachePath);
+                if (string.IsNullOrWhiteSpace(directory) || string.IsNullOrWhiteSpace(cacheFileName))
                 {
                     return;
                 }
 
-                var backups = Directory.GetFiles(directory, Path.GetFileName(cachePath) + "*.bak")
+                var backups = Directory.EnumerateFiles(directory, "*.bak")
+                    .Where(path => IsPluginQuarantineBackup(path, cacheFileName))
                     .OrderByDescending(File.GetLastWriteTimeUtc)
                     .Skip(MaxQuarantineBackups)
                     .ToArray();
@@ -217,10 +331,18 @@ namespace StrmTool
         /// </summary>
         public bool TryGetCachedMediaStreams(string strmPath, out List<MediaStream> mediaStreams)
         {
-            var result = TryReadCacheAsync(strmPath, requireMediaStreams: true, CancellationToken.None)
+            var result = ReadMediaStreamsCache(strmPath);
+            mediaStreams = result.IsValid ? result.Data.MediaStreams : null;
+            return result.IsValid;
+        }
+
+        /// <summary>
+        /// 同步读取媒体流缓存并返回完整状态，明确区分缺失、确认损坏与临时读取失败。
+        /// </summary>
+        public CacheReadResult ReadMediaStreamsCache(string strmPath)
+        {
+            return TryReadCacheAsync(strmPath, requireMediaStreams: true, CancellationToken.None)
                 .ConfigureAwait(false).GetAwaiter().GetResult();
-            mediaStreams = result.found ? result.cache.MediaStreams : null;
-            return result.found;
         }
 
         /// <summary>
@@ -411,6 +533,7 @@ namespace StrmTool
 
                 var json = JsonSerializer.Serialize(cache, JsonOptions);
                 await WriteFileAtomicallyAsync(cachePath, json, cancellationToken).ConfigureAwait(false);
+                QuarantinedCachePaths.TryRemove(Path.GetFullPath(cachePath), out _);
 
                 _logger.LogDebug("Saved full cache (Size={Size}) to {Path}", cache.Size, cachePath);
                 return true;
@@ -436,25 +559,41 @@ namespace StrmTool
         /// </summary>
         public bool TryGetFullCache(string strmPath, out MediaInfoCacheData cacheData)
         {
-            var result = TryReadCacheAsync(strmPath, requireMediaStreams: false, CancellationToken.None)
-                .ConfigureAwait(false).GetAwaiter().GetResult();
-            cacheData = result.cache;
-            return result.found;
+            var result = ReadFullCache(strmPath);
+            cacheData = result.Data;
+            return result.IsValid;
         }
 
         /// <summary>
-        /// 异步读取完整缓存；缓存无效时返回 null。
+        /// 同步读取完整缓存并返回完整状态，明确区分缺失、确认损坏与临时读取失败。
+        /// </summary>
+        public CacheReadResult ReadFullCache(string strmPath)
+        {
+            return TryReadCacheAsync(strmPath, requireMediaStreams: false, CancellationToken.None)
+                .ConfigureAwait(false).GetAwaiter().GetResult();
+        }
+
+        /// <summary>
+        /// 异步读取完整缓存；缓存无效或不可读时返回 null。
         /// 供异步链路使用，避免在 async 方法中同步阻塞线程池线程。
         /// </summary>
         public async Task<MediaInfoCacheData> GetFullCacheAsync(
             string strmPath, CancellationToken cancellationToken = default)
         {
-            var result = await TryReadCacheAsync(strmPath, requireMediaStreams: false, cancellationToken)
-                .ConfigureAwait(false);
-            return result.found ? result.cache : null;
+            var result = await ReadFullCacheAsync(strmPath, cancellationToken).ConfigureAwait(false);
+            return result.IsValid ? result.Data : null;
         }
 
-        private async Task<(bool found, MediaInfoCacheData cache)> TryReadCacheAsync(
+        /// <summary>
+        /// 异步读取完整缓存并返回完整状态，明确区分缺失、确认损坏与临时读取失败。
+        /// </summary>
+        public Task<CacheReadResult> ReadFullCacheAsync(
+            string strmPath, CancellationToken cancellationToken = default)
+        {
+            return TryReadCacheAsync(strmPath, requireMediaStreams: false, cancellationToken);
+        }
+
+        private async Task<CacheReadResult> TryReadCacheAsync(
             string strmPath, bool requireMediaStreams, CancellationToken cancellationToken)
         {
             var gate = GetCacheLock(strmPath);
@@ -465,17 +604,17 @@ namespace StrmTool
                 var validated = ValidateCachePath(strmPath);
                 cachePath = validated.cachePath;
                 if (!validated.valid)
-                    return (false, null);
+                    return new CacheReadResult(CacheReadStatus.Missing, null);
 
                 var json = await File.ReadAllTextAsync(cachePath, cancellationToken).ConfigureAwait(false);
                 var cache = JsonSerializer.Deserialize<MediaInfoCacheData>(json, JsonOptions);
 
                 if (!ValidateCacheStructure(cache, cachePath, requireMediaStreams))
-                    return (false, null);
+                    return new CacheReadResult(CacheReadStatus.Invalid, null);
 
                 RestoreSubtitlePaths(cache.MediaStreams, strmPath);
                 _logger.LogDebug("Loaded full cache (Size={Size}) from {Path}", cache.Size, cachePath);
-                return (true, cache);
+                return new CacheReadResult(CacheReadStatus.Valid, cache);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -485,13 +624,13 @@ namespace StrmTool
             {
                 QuarantineInvalidCacheFile(cachePath, "JSON cannot be deserialized");
                 _logger.LogWarning(ex, "Invalid JSON cache for {Path}", strmPath);
-                return (false, null);
+                return new CacheReadResult(CacheReadStatus.Invalid, null);
             }
             catch (Exception ex)
             {
                 // 读取失败不等于格式损坏；权限/共享冲突等暂态错误不能触发隔离。
                 _logger.LogWarning(ex, "Error reading full cache from {Path}", strmPath);
-                return (false, null);
+                return new CacheReadResult(CacheReadStatus.ReadFailed, null);
             }
             finally
             {

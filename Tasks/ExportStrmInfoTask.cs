@@ -52,10 +52,12 @@ namespace StrmTool
             // 无缓存时无法证明库信息的来源，手动导出以库中信息已经更新为前提。
             var candidates = FilterItemsInParallel(allItems, item =>
             {
-                var streams = service.GetItemMediaStreams(item);
-                bool hasVideo = streams.Any(s => s.Type == MediaStreamType.Video);
-                bool hasAudio = streams.Any(s => s.Type == MediaStreamType.Audio);
-                return (hasVideo || hasAudio) && !cache.HasCacheFile(item.Path);
+                if (!service.TryGetItemMediaStreams(item, out var streams))
+                {
+                    return false;
+                }
+
+                return StrmMediaInfoService.HasUsableMediaStreamsForItem(item, streams) && !cache.HasCacheFile(item.Path);
             }, cancellationToken);
 
             Logger.LogInformation("{Count} strm files have media info but no cache, exporting...", candidates.Count);
@@ -80,8 +82,8 @@ namespace StrmTool
         private async Task<bool> ExportSingleItemAsync(
             StrmMediaInfoService service, MediaInfoCache cache, BaseItem item, CancellationToken cancellationToken)
         {
-            var streams = service.GetItemMediaStreams(item);
-            if (streams.Count == 0)
+            if (!service.TryGetItemMediaStreams(item, out var streams) ||
+                !StrmMediaInfoService.HasUsableMediaStreamsForItem(item, streams))
             {
                 return false;
             }

@@ -576,15 +576,168 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual([], list(self.root.glob("*.tmp")))
 
+    def test_stream_field_types_are_normalized_for_jellyfin(self):
+        payload, err = M["build_jellyfin_cache_payload"](
+            [
+                {
+                    "MediaSourceInfo": {
+                        "Container": "mkv",
+                        "Size": "1234567890",
+                        "RunTimeTicks": "36000000000",
+                        "Bitrate": "15000000",
+                        "MediaStreams": [
+                            {
+                                "Type": "Video",
+                                "Codec": "h264",
+                                "Index": "0",
+                                "Width": "1920",
+                                "Height": "1080",
+                                "BitRate": "15000000",
+                                "BitDepth": "8",
+                                "RefFrames": "99999999999999",
+                                "Score": "not-a-number",
+                                "AverageFrameRate": "23.976",
+                                "Level": "41",
+                                "IsDefault": "true",
+                                "IsForced": "false",
+                                "IsAVC": "true",
+                                "NalLengthSize": 4,
+                            },
+                            {
+                                "Type": "Audio",
+                                "Codec": "aac",
+                                "Index": "1",
+                                "Channels": "6",
+                                "SampleRate": "48000",
+                                "BitRate": "384000",
+                                "IsDefault": "0",
+                                "IsForced": "false",
+                            },
+                        ],
+                    }
+                }
+            ]
+        )
+        self.assertIsNone(err)
+        self.assertEqual(1920, payload["width"])
+        self.assertEqual(1080, payload["height"])
+        self.assertEqual(1234567890, payload["size"])
+        self.assertEqual(36000000000, payload["runTimeTicks"])
+        video, audio = payload["mediaStreams"]
+        self.assertIs(type(video["Index"]), int)
+        self.assertEqual(0, video["Index"])
+        self.assertIs(type(video["Width"]), int)
+        self.assertEqual(1920, video["Width"])
+        self.assertIs(type(video["Height"]), int)
+        self.assertEqual(1080, video["Height"])
+        self.assertIs(type(video["BitRate"]), int)
+        self.assertEqual(15000000, video["BitRate"])
+        self.assertEqual(8, video["BitDepth"])
+        self.assertNotIn("RefFrames", video)
+        self.assertNotIn("Score", video)
+        self.assertIsInstance(video["AverageFrameRate"], float)
+        self.assertAlmostEqual(23.976, video["AverageFrameRate"], places=3)
+        self.assertAlmostEqual(23.976, video["ReferenceFrameRate"], places=3)
+        self.assertIsInstance(video["Level"], float)
+        self.assertTrue(video["IsDefault"])
+        self.assertFalse(video["IsForced"])
+        self.assertTrue(video["IsAVC"])
+        self.assertEqual("4", video["NalLengthSize"])
+        self.assertEqual(6, audio["Channels"])
+        self.assertEqual(48000, audio["SampleRate"])
+        self.assertFalse(audio["IsDefault"])
+
+    def test_external_stream_index_does_not_overflow_int32(self):
+        payload, err = M["build_jellyfin_cache_payload"](
+            [
+                {
+                    "MediaSourceInfo": {
+                        "Container": "mkv",
+                        "MediaStreams": [
+                            {"Type": "Video", "Codec": "h264", "Index": 2147483647},
+                            {
+                                "Type": "Subtitle",
+                                "Codec": "srt",
+                                "Index": 1,
+                                "IsExternal": True,
+                                "Path": "movie.zh.srt",
+                            },
+                        ],
+                    }
+                }
+            ]
+        )
+        self.assertIsNone(err)
+        video, sub = payload["mediaStreams"]
+        self.assertLessEqual(video["Index"], M["INT32_MAX"])
+        self.assertLessEqual(sub["Index"], M["INT32_MAX"])
+        self.assertGreater(sub["Index"], video["Index"])
+        self.assertEqual(0, video["Index"])
+        self.assertEqual(1, sub["Index"])
+
+    def test_internal_stream_indices_are_normalized_with_or_without_external_streams(self):
+        cases = [
+            ("negative_with_external", [-1], True, [0, 1]),
+            ("negative_sequence_with_external", [-2, 0], True, [0, 1, 2]),
+            ("duplicate_with_external", [0, 0], True, [0, 1, 2]),
+            ("negative_without_external", [-1], False, [0]),
+            ("duplicate_without_external", [0, 0], False, [0, 1]),
+            ("valid_indices_remain_stable", [2, 5], True, [2, 5, 6]),
+            ("int32_max_without_external", [M["INT32_MAX"]], False, [M["INT32_MAX"]]),
+        ]
+        for name, indices, include_external, expected in cases:
+            with self.subTest(name=name):
+                streams = [
+                    {"Type": "Video" if index == 0 else "Audio", "Codec": "h264", "Index": value}
+                    for index, value in enumerate(indices)
+                ]
+                if include_external:
+                    streams.append({
+                        "Type": "Subtitle",
+                        "Codec": "srt",
+                        "Index": 0,
+                        "IsExternal": True,
+                        "Path": "movie.zh.srt",
+                    })
+                payload, err = M["build_jellyfin_cache_payload"](
+                    [{"MediaSourceInfo": {"MediaStreams": streams}}]
+                )
+                self.assertIsNone(err)
+                actual = [stream["Index"] for stream in payload["mediaStreams"]]
+                self.assertEqual(expected, actual)
+                self.assertEqual(len(actual), len(set(actual)))
+                self.assertTrue(all(0 <= index <= M["INT32_MAX"] for index in actual))
+
     @unittest.skipUnless(shutil.which("dotnet"), "需要 .NET SDK 验证实际 Jellyfin 缓存读取")
     def test_jellyfin_reads_migrated_cache(self):
         streams = [
-            {"Type": "Video", "Codec": "hevc", "ExtendedVideoType": "Hdr10"},
-            {"Type": "Video", "Codec": "hevc", "ExtendedVideoType": "HyperLogGamma"},
-            {"Type": "Audio", "Codec": "truehd", "Profile": "TrueHD", "Title": "Atmos"},
-            {"Type": "Audio", "Codec": "eac3", "Profile": "EAC3", "Title": "Atmos"},
-            {"Type": "Audio", "Codec": "dts", "Profile": "DTS-HD MA", "Title": "DTS:X"},
-            {"Type": "Subtitle", "Codec": "srt", "DeliveryMethod": "Embed"},
+            {
+                "Type": "Video",
+                "Codec": "hevc",
+                "Index": "0",
+                "Width": "1920",
+                "Height": 1080,
+                "BitRate": "15000000",
+                "AverageFrameRate": "23.976",
+                "Level": "120",
+                "IsDefault": "true",
+                "IsForced": "false",
+                "NalLengthSize": 4,
+                "ExtendedVideoType": "Hdr10",
+            },
+            {"Type": "Video", "Codec": "hevc", "Index": "1", "ExtendedVideoType": "HyperLogGamma"},
+            {
+                "Type": "Audio",
+                "Codec": "truehd",
+                "Index": "2",
+                "Channels": "8",
+                "SampleRate": "48000",
+                "Profile": "TrueHD",
+                "Title": "Atmos",
+            },
+            {"Type": "Audio", "Codec": "eac3", "Index": "3", "Profile": "EAC3", "Title": "Atmos"},
+            {"Type": "Audio", "Codec": "dts", "Index": "4", "Profile": "DTS-HD MA", "Title": "DTS:X"},
+            {"Type": "Subtitle", "Codec": "srt", "Index": "5", "DeliveryMethod": "Embed"},
         ]
         paths = []
         for encoding in ("utf-8-sig", "utf-16", "utf-32"):
@@ -594,6 +747,23 @@ class MigrationTests(unittest.TestCase):
             paths.append(strm)
             result = self.cli(source)
             self.assertEqual(0, result.returncode, result.stderr)
+
+        overflow_source = self.source(
+            "int32-max",
+            streams=[
+                {"Type": "Video", "Codec": "h264", "Index": 2147483647, "Width": "1920", "Height": "1080"},
+                {
+                    "Type": "Subtitle",
+                    "Codec": "srt",
+                    "Index": 1,
+                    "IsExternal": True,
+                    "Path": "movie.zh.srt",
+                },
+            ],
+        )
+        overflow_strm = overflow_source.with_name("movie.strm")
+        self.assertEqual(0, self.cli(overflow_source).returncode)
+        paths.append(overflow_strm)
         project = self.root / "Check.csproj"
         project.write_text(
             '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
@@ -611,9 +781,22 @@ class Program {
         foreach (var path in paths) {
             Check(reader.TryGetFullCache(path, out var cache));
             var s = cache.MediaStreams;
+            if (path.Contains("int32-max", StringComparison.Ordinal)) {
+                Check(s.Count == 2);
+                Check(s[0].Index == 0 && s[1].Index == 1);
+                continue;
+            }
             Check(s[0].VideoRangeType.ToString() == "HDR10");
+            Check(s[0].Width == 1920);
+            Check(s[0].Height == 1080);
+            Check(s[0].BitRate == 15000000);
+            Check(s[0].IsDefault == true);
+            Check(s[0].IsForced == false);
+            Check(s[0].NalLengthSize == "4");
             Check(s[1].VideoRangeType.ToString() == "HLG");
             Check(s[2].AudioSpatialFormat.ToString() == "DolbyAtmos");
+            Check(s[2].Channels == 8);
+            Check(s[2].SampleRate == 48000);
             Check(s[3].AudioSpatialFormat.ToString() == "DolbyAtmos");
             Check(s[4].AudioSpatialFormat.ToString() == "DTSX");
             Check(s[5].DeliveryMethod.ToString() == "Embed");

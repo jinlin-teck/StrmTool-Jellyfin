@@ -79,6 +79,44 @@ namespace StrmTool
         }
 
         /// <summary>
+        /// 尝试获取库条目的媒体流信息，区分"读取成功但无流"与"读取失败"。
+        /// </summary>
+        public bool TryGetItemMediaStreams(BaseItem item, out List<MediaStream> streams)
+        {
+            return _libraryQuery.TryGetItemMediaStreams(item, out streams);
+        }
+
+        /// <summary>
+        /// 检查媒体流集合是否包含该条目类型所需的核心（非外挂）音视频流，
+        /// 防止仅含字幕/封面/外置音轨等异常流被误判为完整媒体信息或覆盖正常内封流。
+        /// </summary>
+        public static bool HasUsableMediaStreamsForItem(BaseItem item, IReadOnlyList<MediaStream> streams)
+        {
+            if (streams == null || streams.Count == 0)
+            {
+                return false;
+            }
+
+            if (item is Audio || item?.MediaType == MediaType.Audio)
+            {
+                return streams.Any(s => IsPrimaryMediaStream(s) && s.Type == MediaStreamType.Audio);
+            }
+
+            if (item is Video || item?.MediaType == MediaType.Video)
+            {
+                return streams.Any(s => IsPrimaryMediaStream(s) && s.Type == MediaStreamType.Video);
+            }
+
+            return streams.Any(s => IsPrimaryMediaStream(s) &&
+                                    (s.Type == MediaStreamType.Video || s.Type == MediaStreamType.Audio));
+        }
+
+        private static bool IsPrimaryMediaStream(MediaStream stream)
+        {
+            return stream != null && !stream.IsExternal;
+        }
+
+        /// <summary>
         /// 保存库条目的媒体流信息
         /// </summary>
         /// <param name="item">库条目</param>
@@ -87,22 +125,46 @@ namespace StrmTool
         public async Task<List<MediaStream>> SaveMediaStreamsAsync(
             BaseItem item, List<MediaStream> mediaStreams, CancellationToken cancellationToken)
         {
-            var (saved, _) = await MergeAndSaveMediaStreamsAsync(item, mediaStreams, cancellationToken).ConfigureAwait(false);
+            var (saved, _) = await MergeAndSaveMediaStreamsAsync(item, mediaStreams, existingStreams: null, cancellationToken).ConfigureAwait(false);
+            return saved;
+        }
+
+        /// <summary>
+        /// 保存库条目的媒体流信息，复用调用方已读取的现有媒体流快照，避免重复查询数据库导致状态不一致。
+        /// </summary>
+        internal async Task<List<MediaStream>> SaveMediaStreamsAsync(
+            BaseItem item,
+            List<MediaStream> mediaStreams,
+            List<MediaStream> existingStreams,
+            CancellationToken cancellationToken)
+        {
+            var (saved, _) = await MergeAndSaveMediaStreamsAsync(item, mediaStreams, existingStreams, cancellationToken).ConfigureAwait(false);
             return saved;
         }
 
         private async Task<(List<MediaStream> Saved, List<MediaStream> Unfiltered)> MergeAndSaveMediaStreamsAsync(
-            BaseItem item, List<MediaStream> mediaStreams, CancellationToken cancellationToken)
+            BaseItem item, List<MediaStream> mediaStreams, List<MediaStream> existingStreams, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var merged = MergeExternalStreams(mediaStreams, GetItemMediaStreams(item));
+            if (existingStreams == null && !_libraryQuery.TryGetItemMediaStreams(item, out existingStreams))
+            {
+                throw new InvalidOperationException(
+                    $"Failed to read existing media streams for '{item?.Name ?? item?.Path}'; aborting save to preserve external streams.");
+            }
+
+            var merged = MergeExternalStreams(mediaStreams, existingStreams);
             if (item is Audio audio)
             {
-                LocalLyricLocator.ApplyAudioLyrics(audio, merged, _logger);
+                LocalLyricLocator.PrepareAudioLyrics(audio, merged, _logger);
             }
 
             var streams = item is Video && IsStrmFile(item.Path) ? ApplyEmbeddedSubtitlePolicy(item, merged) : merged;
             _mediaStreamRepository.SaveMediaStreams(item.Id, streams, cancellationToken);
+            if (item is Audio lyricAudio)
+            {
+                LocalLyricLocator.ApplyAudioLyricMetadata(lyricAudio, merged, _logger);
+            }
+
             if (item is Video video)
             {
                 video.DefaultVideoStreamIndex = streams.FirstOrDefault(s => s.Type == MediaStreamType.Video)?.Index;
@@ -229,8 +291,14 @@ namespace StrmTool
                     },
                     cancellationToken).ConfigureAwait(false);
 
-                if (mediaInfo?.MediaStreams != null && mediaInfo.MediaStreams.Count > 0)
+                if (mediaInfo?.MediaStreams != null && HasUsableMediaStreamsForItem(item, mediaInfo.MediaStreams))
                 {
+                    if (!_libraryQuery.TryGetItemMediaStreams(item, out var existingStreams))
+                    {
+                        _logger.LogWarning("Aborting probe save for {Name}: failed to read existing media streams", fileName);
+                        return new MediaProbeResult();
+                    }
+
                     // 填充返回结果（包含需要的元数据，供缓存使用）
                     result.MediaStreams = mediaInfo.MediaStreams.ToList();
                     result.Size = mediaInfo.Size.GetValueOrDefault();
@@ -253,7 +321,7 @@ namespace StrmTool
 
                     // A fresh probe is authoritative even when cache reads/writes are disabled.
                     ApplyProbeMetadata(item, result);
-                    var (saved, unfiltered) = await MergeAndSaveMediaStreamsAsync(item, result.MediaStreams, cancellationToken).ConfigureAwait(false);
+                    var (saved, unfiltered) = await MergeAndSaveMediaStreamsAsync(item, result.MediaStreams, existingStreams, cancellationToken).ConfigureAwait(false);
                     result.MediaStreams = unfiltered;
 
                     _logger.LogDebug("Successfully saved {Count} media streams and metadata for {Name}",

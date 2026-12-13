@@ -415,6 +415,93 @@ namespace StrmTool.Tests
             Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
         }
 
+        [Fact]
+        public void PruneQuarantineBackupsPreservesManualBackupsAndHandlesWildcardNames()
+        {
+            File.WriteAllText(StrmPath, "https://example.invalid/media-a.mkv");
+
+            // 创建多个时间很早的用户手工备份与非标准命名备份
+            var manualBackups = new[]
+            {
+                CachePath + ".manual.bak",
+                CachePath + ".before-upgrade.bak",
+                CachePath + ".0.bak",
+                CachePath + ".01.bak",
+                CachePath + ".custom.1.bak"
+            };
+            var oldTime = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            foreach (var path in manualBackups)
+            {
+                File.WriteAllText(path, "user-backup");
+                File.SetLastWriteTimeUtc(path, oldTime);
+            }
+
+            // 连续触发 7 次坏缓存隔离，超出插件保留上限 5 份
+            for (int i = 0; i < 7; i++)
+            {
+                File.WriteAllText(CachePath, "{invalid-" + i);
+                File.SetLastWriteTimeUtc(CachePath, oldTime.AddMinutes(i + 1));
+                Assert.False(_cache.TryGetFullCache(StrmPath, out _));
+            }
+
+            // 用户手工备份全部完好保留
+            foreach (var path in manualBackups)
+            {
+                Assert.True(File.Exists(path), $"Manual backup should not be pruned: {path}");
+                Assert.Equal("user-backup", File.ReadAllText(path));
+            }
+
+            // 插件自身隔离备份被限制在 5 份以内
+            var manualSet = new HashSet<string>(manualBackups, StringComparer.Ordinal);
+            var pluginBackups = Directory.EnumerateFiles(_directory, "*.bak")
+                .Where(path => !manualSet.Contains(path))
+                .ToList();
+            Assert.Equal(5, pluginBackups.Count);
+
+            // 非 Windows 平台进一步验证文件名包含 ? 和 * 通配符时不会误删其他条目的备份
+            if (!OperatingSystem.IsWindows())
+            {
+                var wildcardStrm = Path.Combine(_directory, "movie?*.strm");
+                var wildcardCache = Path.Combine(_directory, "movie?*.strmtool.json");
+                var unrelatedBackup = Path.Combine(_directory, "movieXY.strmtool.json.bak");
+                File.WriteAllText(wildcardStrm, "https://example.invalid/w.mkv");
+                File.WriteAllText(unrelatedBackup, "other-movie");
+                File.SetLastWriteTimeUtc(unrelatedBackup, oldTime);
+
+                for (int i = 0; i < 6; i++)
+                {
+                    File.WriteAllText(wildcardCache, "{bad-" + i);
+                    File.SetLastWriteTimeUtc(wildcardCache, oldTime.AddMinutes(10 + i));
+                    Assert.False(_cache.TryGetFullCache(wildcardStrm, out _));
+                }
+
+                Assert.True(File.Exists(unrelatedBackup));
+                Assert.Equal("other-movie", File.ReadAllText(unrelatedBackup));
+            }
+        }
+
+        [Fact]
+        public async Task HasPendingCacheRebuildTracksQuarantinedCacheUntilRebuilt()
+        {
+            File.WriteAllText(StrmPath, "https://example.invalid/media-a.mkv");
+            Assert.False(_cache.HasPendingCacheRebuild(StrmPath));
+
+            // 仅存在用户手工备份时，不应误判为待重建
+            File.WriteAllText(CachePath + ".manual.bak", "manual");
+            Assert.False(_cache.HasPendingCacheRebuild(StrmPath));
+
+            // 坏缓存被隔离后应标记待重建
+            File.WriteAllText(CachePath, "{invalid-json");
+            Assert.False(_cache.TryGetFullCache(StrmPath, out _));
+            Assert.False(_cache.HasCacheFile(StrmPath));
+            Assert.True(_cache.HasPendingCacheRebuild(StrmPath));
+
+            // 重新写入有效缓存后，待重建状态清除
+            Assert.True(await _cache.SaveFullCacheAsync(StrmPath, Streams("h264"), CacheMeta(100, 1000, "mkv")));
+            Assert.True(_cache.HasCacheFile(StrmPath));
+            Assert.False(_cache.HasPendingCacheRebuild(StrmPath));
+        }
+
         private sealed class BlockingQuarantineLogger : ILogger, IDisposable
         {
             public TaskCompletionSource<bool> Quarantined { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

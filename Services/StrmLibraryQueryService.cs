@@ -77,24 +77,35 @@ namespace StrmTool
         /// <returns>媒体流列表，若无法获取则返回空列表</returns>
         public List<MediaStream> GetItemMediaStreams(BaseItem item)
         {
+            return TryGetItemMediaStreams(item, out var streams) ? streams : new List<MediaStream>();
+        }
+
+        /// <summary>
+        /// 尝试获取库条目的媒体流信息，区分"读取成功但无流"与"读取失败"。
+        /// </summary>
+        /// <param name="item">库条目对象</param>
+        /// <param name="streams">读取成功时返回媒体流列表（永不为 null）；读取失败时为 null</param>
+        /// <returns>是否读取成功</returns>
+        public bool TryGetItemMediaStreams(BaseItem item, out List<MediaStream> streams)
+        {
             try
             {
                 // 使用 IHasMediaSources 接口获取媒体流，避免反射
                 if (item is IHasMediaSources hasMediaSources)
                 {
-                    var streams = hasMediaSources.GetMediaStreams();
-                    if (streams != null)
-                    {
-                        return streams.ToList();
-                    }
+                    var result = hasMediaSources.GetMediaStreams();
+                    streams = result != null ? result.ToList() : new List<MediaStream>();
+                    return true;
                 }
 
-                return new List<MediaStream>();
+                streams = new List<MediaStream>();
+                return true;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error getting media streams for {ItemType}", item.GetType().Name);
-                return new List<MediaStream>();
+                _logger.LogError(ex, "Error getting media streams for {ItemType}", item?.GetType().Name ?? "null");
+                streams = null;
+                return false;
             }
         }
     }

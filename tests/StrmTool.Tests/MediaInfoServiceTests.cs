@@ -307,6 +307,42 @@ public sealed class MediaInfoServiceTests
     }
 
     [Fact]
+    public async Task SavingAudioLyricsFailureDoesNotMutateAudioMetadata()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "strmtool-audio-savefail-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string strmPath = Path.Combine(directory, "song.strm");
+            File.WriteAllText(strmPath, "https://example.invalid/music/song.mp3");
+            File.WriteAllText(Path.Combine(directory, "song.lrc"), "[00:00.00]Test lyric");
+            var audio = new TestAudio
+            {
+                Id = Guid.NewGuid(),
+                Path = strmPath,
+                HasLyrics = false,
+                LyricFiles = Array.Empty<string>()
+            };
+            var repository = Proxy<IMediaStreamRepository>((method, args) =>
+                throw new InvalidOperationException("simulated repository write failure"));
+            var service = new StrmMediaInfoService(null, null, repository, NullLogger.Instance);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.SaveMediaStreamsAsync(
+                audio,
+                new List<MediaStream> { new() { Index = 0, Type = MediaStreamType.Audio, Codec = "mp3" } },
+                CancellationToken.None));
+
+            Assert.False(audio.HasLyrics);
+            Assert.Empty(audio.LyricFiles);
+            Assert.Equal(0, audio.Saves);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
     public void CacheRestoreRecoversAudioLyricFlagsAndShortcutPath()
     {
         string directory = Path.Combine(Path.GetTempPath(), "strmtool-audio-restore-" + Guid.NewGuid().ToString("N"));
@@ -556,16 +592,17 @@ public sealed class MediaInfoServiceTests
             using var provider = services.BuildServiceProvider();
             var manager = provider.GetRequiredService<IMediaSourceManager>();
 
-            // 热路径优先使用内存中的 ShortcutPath，不读盘；且 SupportsDirectStream 可从 false 升级为 true
+            // 磁盘 .strm 为权威目标来源，覆盖陈旧的 ShortcutPath 并同步内存字段；SupportsDirectStream 可从 false 升级为 true
             var staticSource = Assert.Single(manager.GetStaticMediaSources(audio, enablePathSubstitution: true));
-            Assert.Equal(shortcutUrl, staticSource.Path);
+            Assert.Equal(fallbackFileUrl, staticSource.Path);
+            Assert.Equal(fallbackFileUrl, audio.ShortcutPath);
             Assert.Equal(MediaProtocol.Http, staticSource.Protocol);
             Assert.True(staticSource.IsRemote);
             Assert.True(staticSource.SupportsDirectStream);
             Assert.Equal("mp3", staticSource.Container);
             Assert.Equal(0, staticSource.DefaultAudioStreamIndex);
 
-            // ShortcutPath 缺失时回退读取 .strm 文件并写回内存 ShortcutPath
+            // ShortcutPath 缺失时起播读取 .strm 文件并写回内存 ShortcutPath，且已有音频流时跳过起播探测
             audio.ShortcutPath = null;
             audio.IsShortcut = false;
             var playbackSource = Assert.Single(await manager.GetPlaybackMediaSources(
@@ -581,6 +618,13 @@ public sealed class MediaInfoServiceTests
             Assert.Equal(MediaProtocol.Http, playbackSource.Protocol);
             Assert.True(playbackSource.IsRemote);
             Assert.True(playbackSource.SupportsDirectStream);
+
+            // .strm 暂时不可用（缺失）时，回退使用内存中的有效 ShortcutPath
+            File.Delete(strmPath);
+            audio.ShortcutPath = shortcutUrl;
+            var fallbackSource = Assert.Single(manager.GetStaticMediaSources(audio, enablePathSubstitution: true));
+            Assert.Equal(shortcutUrl, fallbackSource.Path);
+            File.WriteAllText(strmPath, fallbackFileUrl);
 
             // 尚无音频流时保留 allowMediaProbe=true 兜底
             audio.Streams.Clear();
@@ -688,6 +732,470 @@ public sealed class MediaInfoServiceTests
             Assert.Equal(lastWriteTimeUtc, File.GetLastWriteTimeUtc(strmPath));
             Assert.Equal(length, new FileInfo(strmPath).Length);
             Assert.Equal(target, Assert.Single(manager.GetStaticMediaSources(audio, enablePathSubstitution: true)).Path);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task DecoratorRefreshesRemoteTargetAfterStrmChangeAndSyncsShortcut()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "strmtool-remote-target-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string strmPath = Path.Combine(directory, "track.strm");
+            string urlA = "https://old.example.invalid/music/song-a.mp3";
+            string urlB = "https://new.example.invalid/music/song-b-updated.mp3";
+            string urlC = "https://new.example.invalid/music/song-c-updated.mp3"; // 与 urlB 等长
+            string localFile = Path.Combine(directory, "local.mp3");
+            File.WriteAllText(localFile, "audio");
+            File.WriteAllText(strmPath, urlA);
+
+            var audio = new TestAudio
+            {
+                Id = Guid.NewGuid(),
+                Path = strmPath,
+                Streams = new List<MediaStream> { new() { Index = 0, Type = MediaStreamType.Audio, Codec = "mp3" } }
+            };
+
+            var inner = Proxy<IMediaSourceManager>((method, args) =>
+            {
+                switch (method.Name)
+                {
+                    case nameof(IMediaSourceManager.GetMediaStreams):
+                        return (IReadOnlyList<MediaStream>)audio.Streams;
+                    case nameof(IMediaSourceManager.GetPathProtocol):
+                        return ((string)args[0]).StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                            ? MediaProtocol.Http
+                            : MediaProtocol.File;
+                    case nameof(IMediaSourceManager.SupportsDirectStream):
+                        return (MediaProtocol)args[1] == MediaProtocol.Http;
+                    case nameof(IMediaSourceManager.GetStaticMediaSources):
+                        return (IReadOnlyList<MediaSourceInfo>)new List<MediaSourceInfo>
+                        {
+                            new() { Path = strmPath, Protocol = MediaProtocol.File }
+                        };
+                    case nameof(IMediaSourceManager.GetPlaybackMediaSources):
+                        return Task.FromResult<IReadOnlyList<MediaSourceInfo>>(new List<MediaSourceInfo>
+                        {
+                            new() { Path = strmPath, Protocol = MediaProtocol.File }
+                        });
+                    case nameof(IMediaSourceManager.GetMediaSource):
+                        return Task.FromResult(new MediaSourceInfo { Path = strmPath, Protocol = MediaProtocol.File });
+                    default:
+                        return null;
+                }
+            });
+
+            using var manager = new StrmMediaSourceManagerDecorator(inner, NullLogger.Instance);
+
+            // 首次解析写入 ShortcutPath = urlA
+            Assert.Equal(urlA, Assert.Single(manager.GetStaticMediaSources(audio, enablePathSubstitution: true)).Path);
+            Assert.Equal(urlA, audio.ShortcutPath);
+            Assert.True(audio.IsShortcut);
+
+            // 远程链接更新后（即使 ShortcutPath 仍是旧地址），再次解析必须返回新地址并更新 ShortcutPath
+            File.WriteAllText(strmPath, urlB);
+            Assert.Equal(urlB, Assert.Single(manager.GetStaticMediaSources(audio, enablePathSubstitution: true)).Path);
+            Assert.Equal(urlB, audio.ShortcutPath);
+
+            // 即使同毫秒同长度替换远程链接，起播路径（GetPlaybackMediaSources / GetMediaSource）也必须读到最新地址
+            File.WriteAllText(strmPath, urlC);
+            var playback = Assert.Single(await manager.GetPlaybackMediaSources(audio, null, true, true, CancellationToken.None));
+            Assert.Equal(urlC, playback.Path);
+            Assert.Equal(urlC, audio.ShortcutPath);
+
+            var singleSource = await manager.GetMediaSource(audio, "id", null, true, CancellationToken.None);
+            Assert.Equal(urlC, singleSource.Path);
+
+            // 目标改为本地文件时清除旧的远程 ShortcutPath
+            File.WriteAllText(strmPath, localFile);
+            var localSource = Assert.Single(await manager.GetPlaybackMediaSources(audio, null, true, true, CancellationToken.None));
+            Assert.Equal(localFile, localSource.Path);
+            Assert.Equal(MediaProtocol.File, localSource.Protocol);
+            Assert.False(audio.IsShortcut);
+            Assert.Null(audio.ShortcutPath);
+
+            // .strm 清空后不得回退使用旧的 ShortcutPath
+            audio.IsShortcut = true;
+            audio.ShortcutPath = urlC;
+            File.WriteAllText(strmPath, string.Empty);
+            var emptySource = Assert.Single(await manager.GetPlaybackMediaSources(audio, null, true, true, CancellationToken.None));
+            Assert.Equal(strmPath, emptySource.Path);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public void DecoratorRefreshesMovieStaticMediaSourceExpandedFromShortcutAndProtectsOtherSources()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "strmtool-movie-static-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string strmPath = Path.Combine(directory, "movie.strm");
+            string oldUrl = "https://old.example.invalid/movies/a.mkv";
+            string newUrl = "https://new.example.invalid/movies/b-updated.mkv";
+            string otherVersionUrl = "https://other.example.invalid/movies/4k.mkv";
+            string localFile = Path.Combine(directory, "local.mkv");
+            File.WriteAllText(localFile, "video");
+            File.WriteAllText(strmPath, newUrl);
+
+            var movieId = Guid.NewGuid();
+            var otherVersionId = Guid.NewGuid();
+            var movie = new TestVideo
+            {
+                Id = movieId,
+                Path = strmPath,
+                IsShortcut = true,
+                ShortcutPath = oldUrl
+            };
+
+            string returnedPrimaryPath = oldUrl;
+            var inner = Proxy<IMediaSourceManager>((method, args) =>
+            {
+                switch (method.Name)
+                {
+                    case nameof(IMediaSourceManager.GetPathProtocol):
+                        return ((string)args[0]).StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                            ? MediaProtocol.Http
+                            : MediaProtocol.File;
+                    case nameof(IMediaSourceManager.SupportsDirectStream):
+                        return (MediaProtocol)args[1] == MediaProtocol.Http;
+                    case nameof(IMediaSourceManager.GetStaticMediaSources):
+                        return (IReadOnlyList<MediaSourceInfo>)new List<MediaSourceInfo>
+                        {
+                            new()
+                            {
+                                Id = movieId.ToString("N"),
+                                Type = MediaSourceType.Default,
+                                Path = returnedPrimaryPath,
+                                Protocol = MediaProtocol.Http,
+                                IsRemote = true,
+                                SupportsDirectStream = true
+                            },
+                            new()
+                            {
+                                Id = otherVersionId.ToString("N"),
+                                Type = MediaSourceType.Default,
+                                Path = otherVersionUrl,
+                                Protocol = MediaProtocol.Http,
+                                IsRemote = true,
+                                SupportsDirectStream = true
+                            },
+                            new()
+                            {
+                                Id = movieId.ToString("N"),
+                                Type = MediaSourceType.Default,
+                                LiveStreamId = "live-1",
+                                Path = oldUrl,
+                                Protocol = MediaProtocol.Http,
+                                IsRemote = true
+                            }
+                        };
+                    default:
+                        return null;
+                }
+            });
+
+            using var manager = new StrmMediaSourceManagerDecorator(inner, NullLogger.Instance);
+
+            // 1. 电影静态源已被 Jellyfin 展开为旧 ShortcutPath，应刷新为新远程地址且不误改其他版本与直播源
+            var sources = manager.GetStaticMediaSources(movie, enablePathSubstitution: true);
+            Assert.Equal(newUrl, sources[0].Path);
+            Assert.Equal(MediaProtocol.Http, sources[0].Protocol);
+            Assert.True(sources[0].IsRemote);
+            Assert.Equal(newUrl, movie.ShortcutPath);
+            Assert.Equal(otherVersionUrl, sources[1].Path);
+            Assert.Equal(oldUrl, sources[2].Path);
+
+            // 2. 电影 .strm 清空后，即使 Jellyfin 返回了旧 ShortcutPath，静态源也不能返回失效旧地址
+            returnedPrimaryPath = newUrl;
+            movie.IsShortcut = true;
+            movie.ShortcutPath = newUrl;
+            File.WriteAllText(strmPath, string.Empty);
+            var afterEmpty = manager.GetStaticMediaSources(movie, enablePathSubstitution: true);
+            Assert.Equal(strmPath, afterEmpty[0].Path);
+            Assert.Equal(MediaProtocol.File, afterEmpty[0].Protocol);
+            Assert.False(afterEmpty[0].IsRemote);
+            Assert.False(afterEmpty[0].SupportsDirectStream);
+            Assert.False(movie.IsShortcut);
+            Assert.Null(movie.ShortcutPath);
+            Assert.Equal(otherVersionUrl, afterEmpty[1].Path);
+
+            // 3. 电影 .strm 改为本地文件后，静态源切回本地协议并清除 ShortcutPath
+            returnedPrimaryPath = newUrl;
+            movie.IsShortcut = true;
+            movie.ShortcutPath = newUrl;
+            File.WriteAllText(strmPath, localFile);
+            var afterLocal = manager.GetStaticMediaSources(movie, enablePathSubstitution: true);
+            Assert.Equal(localFile, afterLocal[0].Path);
+            Assert.Equal(MediaProtocol.File, afterLocal[0].Protocol);
+            Assert.False(afterLocal[0].IsRemote);
+            Assert.False(movie.IsShortcut);
+            Assert.Null(movie.ShortcutPath);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task ExtractionReadsLatestExternalStreamsAfterProbeBeforeSaving()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "strmtool-probe-refresh-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string strmPath = Path.Combine(directory, "movie.strm");
+            string subtitlePath = Path.Combine(directory, "movie.zh.srt");
+            File.WriteAllText(strmPath, "https://example.invalid/movie.mkv");
+            var item = new TestVideo
+            {
+                Id = Guid.NewGuid(),
+                Path = strmPath,
+                Streams = new List<MediaStream> { new() { Index = 0, Type = MediaStreamType.Video, Codec = "h264" } }
+            };
+            var encoder = Proxy<IMediaEncoder>((method, args) =>
+            {
+                item.Streams.Add(new MediaStream
+                {
+                    Index = 1,
+                    Type = MediaStreamType.Subtitle,
+                    IsExternal = true,
+                    Path = subtitlePath
+                });
+                return Task.FromResult(new MediaInfo
+                {
+                    MediaStreams = new List<MediaStream> { new() { Index = 0, Type = MediaStreamType.Video, Codec = "hevc" } }
+                });
+            });
+            List<MediaStream> saved = null;
+            var repository = Proxy<IMediaStreamRepository>((method, args) =>
+            {
+                saved = ((IReadOnlyList<MediaStream>)args[1]).ToList();
+                item.Streams = saved;
+                return null;
+            });
+            var library = Proxy<ILibraryManager>((method, args) => null);
+            using var task = new ExtractHarness(library, encoder, repository, cacheEnabled: false, ignoreCache: false);
+
+            await task.ExtractSingleItemAsync(item, CancellationToken.None);
+
+            Assert.True(item.StreamReads >= 2);
+            Assert.Contains(saved, stream => stream.IsExternal && stream.Path == subtitlePath);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task ExtractionAbortsProbeSaveWhenLatestStreamReadFails()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "strmtool-probe-readfail-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string strmPath = Path.Combine(directory, "movie.strm");
+            File.WriteAllText(strmPath, "https://example.invalid/movie.mkv");
+            var item = new TestVideo
+            {
+                Id = Guid.NewGuid(),
+                Path = strmPath,
+                Size = 1000,
+                Container = "mkv",
+                FailStreamReadAt = 2,
+                Streams = new List<MediaStream> { new() { Index = 0, Type = MediaStreamType.Video, Codec = "h264" } }
+            };
+            var encoder = Proxy<IMediaEncoder>((method, args) => Task.FromResult(new MediaInfo
+            {
+                Size = 9999,
+                Container = "mp4",
+                MediaStreams = new List<MediaStream> { new() { Index = 0, Type = MediaStreamType.Video, Codec = "hevc" } }
+            }));
+            int repositorySaves = 0;
+            var repository = Proxy<IMediaStreamRepository>((method, args) =>
+            {
+                if (method.Name == nameof(IMediaStreamRepository.SaveMediaStreams))
+                {
+                    repositorySaves++;
+                }
+
+                return null;
+            });
+            var library = Proxy<ILibraryManager>((method, args) => null);
+            using var task = new ExtractHarness(library, encoder, repository, cacheEnabled: false, ignoreCache: false);
+
+            await task.ExtractSingleItemAsync(item, CancellationToken.None);
+
+            Assert.True(item.StreamReads >= 2);
+            Assert.Equal(0, repositorySaves);
+            Assert.Equal(0, item.Saves);
+            Assert.Equal(1000L, item.Size);
+            Assert.Equal("mkv", item.Container);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task SavingAndProbingAbortWhenExistingMediaStreamReadFails()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "strmtool-readfail-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string strmPath = Path.Combine(directory, "movie.strm");
+            File.WriteAllText(strmPath, "https://example.invalid/movie.mkv");
+
+            var item = new FailingReadVideo
+            {
+                Id = Guid.NewGuid(),
+                Name = "Movie",
+                Path = strmPath,
+                Size = 1000,
+                Container = "mkv"
+            };
+            int repositorySaves = 0;
+            var repository = Proxy<IMediaStreamRepository>((method, args) =>
+            {
+                if (method.Name == nameof(IMediaStreamRepository.SaveMediaStreams))
+                {
+                    repositorySaves++;
+                }
+
+                return null;
+            });
+            var encoder = Proxy<IMediaEncoder>((method, args) => Task.FromResult(new MediaInfo
+            {
+                Size = 9999,
+                Container = "mp4",
+                MediaStreams = new List<MediaStream> { new() { Index = 0, Type = MediaStreamType.Video, Codec = "hevc" } }
+            }));
+            var service = new StrmMediaInfoService(null, encoder, repository, NullLogger.Instance);
+
+            Assert.False(service.TryGetItemMediaStreams(item, out var readStreams));
+            Assert.Null(readStreams);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                service.SaveMediaStreamsAsync(
+                    item,
+                    new List<MediaStream> { new() { Index = 0, Type = MediaStreamType.Video, Codec = "h264" } },
+                    CancellationToken.None));
+            Assert.Equal(0, repositorySaves);
+            Assert.Equal(0, item.Saves);
+
+            var probeResult = await service.ProbeMediaStreamsAsync(item, CancellationToken.None);
+            Assert.False(probeResult.Success);
+            Assert.Equal(0, repositorySaves);
+            Assert.Equal(0, item.Saves);
+            Assert.Equal(1000L, item.Size);
+            Assert.Equal("mkv", item.Container);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task DeletedOrReplacedLocalLyricsAreDetectedAndSynchronized()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "strmtool-lyric-sync-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string strmPath = Path.Combine(directory, "song.strm");
+            string lrcPath = Path.Combine(directory, "song.lrc");
+            string elrcPath = Path.Combine(directory, "song.elrc");
+            File.WriteAllText(strmPath, "https://example.invalid/music/song.mp3");
+            File.WriteAllText(lrcPath, "[00:00.00]old");
+
+            var audio = new TestAudio
+            {
+                Id = Guid.NewGuid(),
+                Name = "song",
+                Path = strmPath,
+                Album = "Album",
+                Artists = new[] { "Artist" },
+                AlbumArtists = new[] { "Artist" },
+                HasLyrics = true,
+                LyricFiles = new[] { lrcPath },
+                Streams = new List<MediaStream>
+                {
+                    new() { Index = 0, Type = MediaStreamType.Audio, Codec = "mp3" },
+                    new() { Index = 1, Type = MediaStreamType.Lyric, Path = lrcPath }
+                }
+            };
+
+            var cache = new MediaInfoCache(NullLogger.Instance);
+            Assert.True(await cache.SaveFullCacheAsync(
+                strmPath,
+                audio.Streams,
+                new MediaInfoCacheData
+                {
+                    Size = 5000000,
+                    RunTimeTicks = 1800000000,
+                    Container = "mp3",
+                    AudioTagsProbed = true,
+                    Album = "Album",
+                    Artists = new List<string> { "Artist" },
+                    AlbumArtists = new List<string> { "Artist" }
+                }));
+
+            // 初始状态与磁盘一致，无需同步
+            Assert.False(StrmMediaInfoService.HasMissingLocalLyrics(audio, audio.Streams));
+
+            // 删除 .lrc 后，必须检测到陈旧歌词需要清理
+            File.Delete(lrcPath);
+            Assert.True(StrmMediaInfoService.HasMissingLocalLyrics(audio, audio.Streams));
+
+            var repository = Proxy<IMediaStreamRepository>((method, args) =>
+            {
+                if (method.Name == nameof(IMediaStreamRepository.SaveMediaStreams))
+                {
+                    audio.Streams = ((IReadOnlyList<MediaStream>)args[1]).ToList();
+                }
+
+                return null;
+            });
+            var library = Proxy<ILibraryManager>((method, args) => method.Name switch
+            {
+                nameof(ILibraryManager.GetItemList) => new List<BaseItem> { audio },
+                nameof(ILibraryManager.GetItemById) => audio,
+                _ => null
+            });
+            var encoder = Proxy<IMediaEncoder>((method, args) => throw new InvalidOperationException("Should not probe when cache is valid"));
+
+            using var extractTask = new ExtractHarness(library, encoder, repository, cacheEnabled: true, ignoreCache: false, ignoreExisting: false);
+            await extractTask.ExtractSingleItemAsync(audio, CancellationToken.None);
+
+            Assert.DoesNotContain(audio.Streams, s => s.Type == MediaStreamType.Lyric);
+            Assert.False(audio.HasLyrics);
+            Assert.Empty(audio.LyricFiles);
+            Assert.False(StrmMediaInfoService.HasMissingLocalLyrics(audio, audio.Streams));
+
+            // 替换为 .elrc 后，必须检测到新歌词并同步到流与属性
+            File.WriteAllText(elrcPath, "[00:00.00]new");
+            Assert.True(StrmMediaInfoService.HasMissingLocalLyrics(audio, audio.Streams));
+
+            await extractTask.ExtractSingleItemAsync(audio, CancellationToken.None);
+            var syncedLyric = Assert.Single(audio.Streams, s => s.Type == MediaStreamType.Lyric);
+            Assert.Equal(elrcPath, syncedLyric.Path);
+            Assert.True(audio.HasLyrics);
+            Assert.Equal(new[] { elrcPath }, audio.LyricFiles);
+            Assert.False(StrmMediaInfoService.HasMissingLocalLyrics(audio, audio.Streams));
         }
         finally
         {
@@ -985,10 +1493,32 @@ public sealed class MediaInfoServiceTests
     {
         public List<MediaStream> Streams { get; set; } = new();
         public int Saves { get; private set; }
-        IReadOnlyList<MediaStream> IHasMediaSources.GetMediaStreams() => Streams;
+        public int StreamReads { get; private set; }
+        public int FailStreamReadAt { get; set; }
+        IReadOnlyList<MediaStream> IHasMediaSources.GetMediaStreams()
+        {
+            StreamReads++;
+            if (StreamReads == FailStreamReadAt)
+            {
+                throw new IOException("simulated DB read failure");
+            }
+
+            return Streams;
+        }
         public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
+            Saves++;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FailingReadVideo : Video, IHasMediaSources
+    {
+        public int Saves { get; private set; }
+        IReadOnlyList<MediaStream> IHasMediaSources.GetMediaStreams() => throw new IOException("simulated DB read failure");
+        public override Task UpdateToRepositoryAsync(ItemUpdateType reason, CancellationToken token)
+        {
             Saves++;
             return Task.CompletedTask;
         }

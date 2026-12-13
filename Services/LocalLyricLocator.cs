@@ -17,22 +17,82 @@ namespace StrmTool
         // 对齐 Jellyfin 核心 Emby.Naming.Common.NamingOptions.LyricFileExtensions，按优先级顺序排列。
         private static readonly string[] LyricFileExtensions = new[] { ".lrc", ".elrc", ".txt" };
 
-        public static bool HasMissingLocalLyrics(BaseItem item, IReadOnlyList<MediaStream> currentStreams, ILogger logger = null)
+        private static bool IsStaleLocalLyricStream(MediaStream stream)
         {
-            if (!(item is Audio))
-            {
-                return false;
-            }
-
-            if (currentStreams != null && currentStreams.Any(s => s.Type == MediaStreamType.Lyric))
-            {
-                return false;
-            }
-
-            return FindLocalLyricFiles(item.Path, logger).Count > 0;
+            return stream != null &&
+                   stream.Type == MediaStreamType.Lyric &&
+                   stream.IsExternalUrl != true &&
+                   !string.IsNullOrWhiteSpace(stream.Path) &&
+                   Path.IsPathRooted(stream.Path) &&
+                   !File.Exists(stream.Path);
         }
 
-        public static void ApplyAudioLyrics(Audio audio, List<MediaStream> streams, ILogger logger = null)
+        public static bool HasMissingLocalLyrics(BaseItem item, IReadOnlyList<MediaStream> currentStreams, ILogger logger = null)
+        {
+            if (item is not Audio audio)
+            {
+                return false;
+            }
+
+            var streams = currentStreams ?? Array.Empty<MediaStream>();
+            var localLyrics = FindLocalLyricFiles(audio.Path, logger);
+            bool strmExists = !string.IsNullOrWhiteSpace(audio.Path) && File.Exists(audio.Path);
+
+            if (!strmExists)
+            {
+                if (streams.Any(s => s != null && s.Type == MediaStreamType.Lyric))
+                {
+                    return false;
+                }
+
+                return localLyrics.Count > 0;
+            }
+
+            // 已有本地歌词流指向的文件已被删除或替换
+            if (streams.Any(IsStaleLocalLyricStream))
+            {
+                return true;
+            }
+
+            var activeLyricStreams = streams
+                .Where(s => s != null && s.Type == MediaStreamType.Lyric)
+                .ToList();
+
+            // 尚无歌词流但同目录存在本地歌词文件
+            if (activeLyricStreams.Count == 0 && localLyrics.Count > 0)
+            {
+                return true;
+            }
+
+            // 检查 HasLyrics 与 LyricFiles 是否与当前有效歌词流及磁盘歌词文件一致
+            var expectedLyricPaths = activeLyricStreams
+                .Where(s => !string.IsNullOrWhiteSpace(s.Path))
+                .Select(s => s.Path)
+                .Concat(localLyrics)
+                .Distinct(StrmPathHelper.PathComparer)
+                .ToArray();
+
+            bool expectedHasLyrics = activeLyricStreams.Count > 0 || localLyrics.Count > 0;
+            if ((audio.HasLyrics == true) != expectedHasLyrics)
+            {
+                return true;
+            }
+
+            var currentLyricFiles = (audio.LyricFiles ?? Array.Empty<string>())
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StrmPathHelper.PathComparer)
+                .ToArray();
+
+            if (currentLyricFiles.Length != expectedLyricPaths.Length)
+            {
+                return true;
+            }
+
+            var expectedSet = new HashSet<string>(expectedLyricPaths, StrmPathHelper.PathComparer);
+            return !currentLyricFiles.All(expectedSet.Contains);
+        }
+
+        public static void PrepareAudioLyrics(Audio audio, List<MediaStream> streams, ILogger logger = null)
         {
             if (audio == null || streams == null)
             {
@@ -42,13 +102,7 @@ namespace StrmTool
             // 若音频条目在本地磁盘存在，剔除已不存在的陈旧本地歌词流路径（保留远程歌词或无路径内嵌歌词）
             if (!string.IsNullOrWhiteSpace(audio.Path) && File.Exists(audio.Path))
             {
-                streams.RemoveAll(s =>
-                    s != null &&
-                    s.Type == MediaStreamType.Lyric &&
-                    s.IsExternalUrl != true &&
-                    !string.IsNullOrWhiteSpace(s.Path) &&
-                    Path.IsPathRooted(s.Path) &&
-                    !File.Exists(s.Path));
+                streams.RemoveAll(IsStaleLocalLyricStream);
             }
 
             var localLyrics = FindLocalLyricFiles(audio.Path, logger);
@@ -62,7 +116,16 @@ namespace StrmTool
                     Index = nextIndex
                 });
             }
+        }
 
+        public static void ApplyAudioLyricMetadata(Audio audio, List<MediaStream> streams, ILogger logger = null)
+        {
+            if (audio == null || streams == null)
+            {
+                return;
+            }
+
+            var localLyrics = FindLocalLyricFiles(audio.Path, logger);
             var lyricPaths = streams
                 .Where(s => s.Type == MediaStreamType.Lyric && !string.IsNullOrWhiteSpace(s.Path))
                 .Select(s => s.Path)

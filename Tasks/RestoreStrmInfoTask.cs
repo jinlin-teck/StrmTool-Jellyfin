@@ -57,17 +57,20 @@ namespace StrmTool
                     return false;
                 }
 
-                var streams = service.GetItemMediaStreams(item);
-                bool hasVideo = streams.Any(s => s.Type == MediaStreamType.Video);
-                bool hasAudio = streams.Any(s => s.Type == MediaStreamType.Audio);
+                if (!service.TryGetItemMediaStreams(item, out var streams))
+                {
+                    return false;
+                }
 
-                if (hasVideo || hasAudio)
+                bool hasUsableStreams = StrmMediaInfoService.HasUsableMediaStreamsForItem(item, streams);
+                if (hasUsableStreams)
                 {
                     return StrmMediaInfoService.NeedsRestore(item, cacheData, LibraryManager)
                         || StrmMediaInfoService.HasMissingLocalLyrics(item, streams);
                 }
 
-                return cacheData.MediaStreams != null && cacheData.MediaStreams.Count > 0;
+                return StrmMediaInfoService.HasUsableMediaStreamsForItem(item, cacheData.MediaStreams)
+                    || StrmMediaInfoService.NeedsRestore(item, cacheData, LibraryManager);
             }, cancellationToken);
 
             Logger.LogInformation("{Count} strm files need restore from cache", candidates.Count);
@@ -102,17 +105,33 @@ namespace StrmTool
 
             bool changed = false;
 
-            var streams = service.GetItemMediaStreams(item);
-            bool hasVideo = streams.Any(s => s.Type == MediaStreamType.Video);
-            bool hasAudio = streams.Any(s => s.Type == MediaStreamType.Audio);
-            bool missingLyrics = StrmMediaInfoService.HasMissingLocalLyrics(item, streams);
-
-            if ((!hasVideo && !hasAudio || missingLyrics) && cacheData.MediaStreams != null && cacheData.MediaStreams.Count > 0)
+            if (!service.TryGetItemMediaStreams(item, out var streams))
             {
-                await service.SaveMediaStreamsAsync(item, cacheData.MediaStreams, cancellationToken).ConfigureAwait(false);
+                Logger.LogWarning("{Name}: failed to read existing media streams, skipping restore", item.Name);
+                return false;
+            }
+
+            bool hasUsableStreams = StrmMediaInfoService.HasUsableMediaStreamsForItem(item, streams);
+            bool needsLyricSync = StrmMediaInfoService.HasMissingLocalLyrics(item, streams);
+            bool hasUsableCachedStreams = StrmMediaInfoService.HasUsableMediaStreamsForItem(item, cacheData.MediaStreams);
+
+            if (!hasUsableStreams)
+            {
+                if (hasUsableCachedStreams)
+                {
+                    await service.SaveMediaStreamsAsync(item, cacheData.MediaStreams, streams, cancellationToken).ConfigureAwait(false);
+                    changed = true;
+                    Logger.LogInformation("{Name}: media streams restored from cache ({Count} streams)",
+                        item.Name, cacheData.MediaStreams.Count);
+                }
+            }
+            else if (needsLyricSync)
+            {
+                var streamsToSave = hasUsableCachedStreams ? cacheData.MediaStreams : streams;
+                await service.SaveMediaStreamsAsync(item, streamsToSave, streams, cancellationToken).ConfigureAwait(false);
                 changed = true;
-                Logger.LogInformation("{Name}: media streams restored from cache ({Count} streams)",
-                    item.Name, cacheData.MediaStreams.Count);
+                Logger.LogInformation("{Name}: local lyrics synchronized ({Count} streams)",
+                    item.Name, streamsToSave.Count);
             }
 
             // 元数据恢复：逐字段判断仍缺失才写入（与 ItemUpdateListener 共用逻辑，并发执行幂等）
