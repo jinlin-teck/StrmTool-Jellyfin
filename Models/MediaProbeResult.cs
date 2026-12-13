@@ -12,7 +12,6 @@ namespace StrmTool
         public long Size { get; set; }
         public long? RunTimeTicks { get; set; }
         public string Container { get; set; }
-        public string StrmContentHash { get; set; }
         public string TargetPath { get; set; }
         public int Width { get; set; }
         public int Height { get; set; }

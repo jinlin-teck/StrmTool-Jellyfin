@@ -176,7 +176,6 @@ namespace StrmTool
                     item.Path,
                     probeResult.MediaStreams,
                     MediaInfoCacheData.FromProbeResult(probeResult),
-                    expectedStrmContentHash: probeResult.StrmContentHash,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
 

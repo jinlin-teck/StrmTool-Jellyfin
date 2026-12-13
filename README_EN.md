@@ -4,7 +4,7 @@
 
 **StrmTool** is a `.strm` media enhancement plugin built for Jellyfin. By pre-extracting technical media information (video codec, resolution, HDR, audio tracks, subtitles, etc.), persisting local caches, protecting metadata from being reset, and enabling direct playback for `.strm` audio files, it dramatically improves library presentation and playback startup speed for cloud and remote media streams.
 
-> **Current Version**: `v2.6.3` (Targets **Jellyfin 12.1.0** / .NET 10; for Emby servers, see [StrmTool for Emby](https://github.com/jinlin-teck/StrmTool))
+> **Current Version**: `v2.6.3` (Targets **Jellyfin 12.1.0** / .NET 10; if you are using **Emby** or a **Jellyfin version earlier than 12**, please visit the [StrmTool repository](https://github.com/jinlin-teck/StrmTool) to download the Emby edition or legacy Jellyfin plugin builds)
 >
 > **Recommended Companion**: Need to batch-generate `.strm` files from OpenList / Alist cloud drives? Check out my companion project [openlist-strm](https://github.com/jinlin-teck/openlist-strm) — a lightweight `.strm` generator service with WebUI that pairs seamlessly with this plugin.
 
@@ -18,9 +18,8 @@
 - **Full Media Type Coverage**: Supports Movies, Episodes, Music Videos, and Audio `.strm` items.
 - **Non-Intrusive to Metadata**: Only probes technical media streams and specs — **never overwrites** scraped metadata such as titles, overviews, cast, or artwork.
 
-### 2. 💾 Smart Local Caching & Content Fingerprinting
-- **Sidecar Cache Files**: Automatically saves extracted technical info to `{filename}.strmtool.json` alongside each `.strm` file. Subsequent scans or library rebuilds import directly from local cache in milliseconds, avoiding repeated remote probes and cloud drive rate limits.
-- **STRM Content Fingerprint Validation**: Computes and verifies a SHA256 fingerprint of the `.strm` content by default. When the URL inside a `.strm` file changes to a new media source, stale caches are automatically invalidated and re-probed.
+### 2. 💾 Smart Local Caching & Self-Healing
+- **Sidecar Cache Files**: Automatically saves extracted technical info to `{filename}.strmtool.json` alongside each `.strm` file. Subsequent scans, mount path migrations, or library rebuilds import directly from local cache in milliseconds, avoiding repeated remote probes and cloud drive rate limits.
 - **Automatic Corrupt Cache Isolation**: Corrupt or invalid `.strmtool.json` files are automatically renamed to `.bak` so they never block future extraction or export runs.
 
 ### 3. 🛡️ Metadata Reset Protection & Auto-Recovery
@@ -40,7 +39,7 @@
 
 ## 📦 Installation
 
-> ⚠️ **Compatibility**: Version `v2.6.3` is built specifically for **Jellyfin 12.1.0** (.NET 10). Compatibility with Jellyfin 10.11.x or earlier versions is not supported. Please choose the plugin build matching your Jellyfin server version.
+> ⚠️ **Compatibility**: Version `v2.6.3` is built specifically for **Jellyfin 12.1.0** (.NET 10) and is not compatible with Jellyfin versions earlier than 12 (such as 10.11.x or older). If you are running an earlier Jellyfin version or need legacy plugin builds, please download them from the [StrmTool repository](https://github.com/jinlin-teck/StrmTool).
 
 ### Method 1: Install via Jellyfin Plugin Repository (Recommended, Supports Updates)
 
@@ -75,7 +74,6 @@ Open **Jellyfin Dashboard → Plugins → StrmTool** to configure the plugin.
 | :--- | :---: | :--- |
 | **Automatically extract media info for new strm files** | Enabled | Automatically queues newly added `.strm` files for background media info extraction without running scheduled tasks manually. |
 | **Enable media info caching** | Enabled | Saves extracted media streams and technical metadata to `{filename}.strmtool.json` in the same folder for instant reuse. |
-| **Verify STRM content fingerprint** | Enabled | Invalidates the cache and re-probes when the URL inside a `.strm` file changes. Disable temporarily only when migrating NAS/cloud mount paths where the underlying media file is unchanged. |
 
 ### Performance & Concurrency
 
@@ -102,7 +100,7 @@ Navigate to **Jellyfin Dashboard → Scheduled Tasks** under the **`StrmTool`** 
 
 | Task Name | Remote Network Requests | Purpose & Behavior |
 | :--- | :---: | :--- |
-| **Extract Strm Media Info** | On-demand (Cache first) | **Primary Task**. Scans the library for `.strm` items missing media streams or with mismatched cache fingerprints. Imports from valid local cache in milliseconds, or probes the remote server and writes a new cache file. Recommended for a daily off-peak schedule. |
+| **Extract Strm Media Info** | On-demand (Cache first) | **Primary Task**. Scans the library for `.strm` items missing media streams or with corrupt cache files. Imports from valid local cache in milliseconds, or probes the remote server and writes a new cache file. Recommended for a daily off-peak schedule. |
 | **Export Strm Media Info Cache** | **No** (100% Local) | **Initialize Caches**. Exports existing media streams and technical metadata from the Jellyfin database into `.strmtool.json` files for items that do not yet have a cache file. Never overwrites existing caches. |
 | **Restore Strm Media Info from Cache** | **No** (100% Local) | **Fast Recovery**. Batch-restores missing media streams, file size, resolution, runtime, bitrate, and local external lyrics from valid `.strmtool.json` cache files without any remote probing. |
 
@@ -118,11 +116,7 @@ Keep the default settings. Newly added `.strm` movies, shows, and music tracks w
 2. Run **Extract Strm Media Info** to probe and cache any remaining `.strm` items that still lack media info.
 
 ### 3. Rebuilding a Library or Migrating Mount Paths
-- **Same URLs / Paths**: Keep your `.strmtool.json` files alongside your `.strm` files. After scanning the library, run **Restore Strm Media Info from Cache** (or **Extract Strm Media Info**) to restore all media streams and specs locally in seconds.
-- **Changed Cloud Domain / Mount Path (Same Underlying Media Files)**:
-  1. Disable **Verify STRM content fingerprint** in plugin settings and save.
-  2. Run **Restore Strm Media Info from Cache** to reuse the existing caches without remote probing.
-  3. *(Note: Reading caches while validation is disabled does not rewrite the stored fingerprint; re-enabling validation later will still reject mismatched fingerprints and trigger re-probing.)*
+- Keep your `.strmtool.json` files alongside your `.strm` files (even after changing cloud domains or mount paths). After scanning the library, run **Restore Strm Media Info from Cache** (or **Extract Strm Media Info**) to restore all media streams and specs locally in seconds without remote probing.
 
 ---
 
@@ -132,5 +126,5 @@ Keep the default settings. Newly added `.strm` movies, shows, and music tracks w
    - No. StrmTool merges and preserves external subtitles and audio tracks discovered by Jellyfin when saving or restoring media streams.
    - Local external subtitles and lyrics (`.lrc`/`.elrc`/`.txt`) in the same folder as the `.strm` file are cached by filename only and automatically resolved back to absolute paths on read, making directory moves portable.
 2. **What if I replace a media source with a higher quality version (e.g., 1080p → 4K) under the same `.strm` filename?**
-   - As long as **Verify STRM content fingerprint** is enabled (default) and the URL inside the `.strm` file changes, running **Extract Strm Media Info** will detect the fingerprint mismatch, re-probe the remote source, and update resolution, bitrate, runtime, and file size.
-   - If your `.strm` file uses a static redirect URL whose text content never changes when the underlying file changes, temporarily enable both **Ignore existing media streams** and **Ignore cache and force remote probe**, run the extraction task, and then turn both options back off.
+   - **Recommended (re-probe only affected items)**: Delete the old `.strmtool.json` alongside the updated `.strm` file, temporarily enable **Ignore existing media streams** (keeping **Ignore cache and force remote probe** disabled), run **Extract Strm Media Info**, and then turn it back off. Items with existing valid caches still reuse local cache without remote requests, while items whose cache was deleted are re-probed and re-cached.
+   - **Full-library force refresh (use with caution)**: Enabling both **Ignore existing media streams** and **Ignore cache and force remote probe** will trigger remote probes for the **entire library**, which may hit cloud drive rate limits; turn both options off once done.

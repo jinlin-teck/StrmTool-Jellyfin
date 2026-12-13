@@ -12,7 +12,7 @@ using MediaBrowser.Controller.Persistence;
 namespace StrmTool
 {
     /// <summary>
-    /// 在后台恢复被重置的元数据，并识别已换源的 STRM 视频。
+    /// 在后台恢复被重置的元数据。
     /// </summary>
     public class ItemUpdateListener : IDisposable
     {
@@ -23,8 +23,6 @@ namespace StrmTool
         private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private volatile PluginConfiguration _config;
         private volatile bool _isDisposed = false;
-
-        internal event EventHandler<BaseItem> StrmSourceChanged;
 
         public ItemUpdateListener(
             ILibraryManager libraryManager,
@@ -137,30 +135,11 @@ namespace StrmTool
                     return;
                 }
 
-                bool checkSourceChange = StrmSourceChanged != null && item is Video &&
-                    config.EnableAutoExtract && config.VerifyStrmContentHash;
-                var cacheData = await _mediaCache.GetFullCacheAsync(item.Path,
-                    verifyContentHash: checkSourceChange ? false : null, cancellationToken: _disposeCts.Token)
+                var cacheData = await _mediaCache.GetFullCacheAsync(item.Path, cancellationToken: _disposeCts.Token)
                     .ConfigureAwait(false);
                 if (cacheData == null)
                 {
                     return;
-                }
-
-                if (checkSourceChange)
-                {
-                    // A mismatch between two known fingerprints is evidence of a new source.
-                    var currentHash = MediaInfoCache.GetStrmContentHash(item.Path);
-                    if (currentHash == null || string.IsNullOrEmpty(cacheData.StrmContentHash))
-                    {
-                        return;
-                    }
-
-                    if (!string.Equals(currentHash, cacheData.StrmContentHash, StringComparison.Ordinal))
-                    {
-                        StrmSourceChanged?.Invoke(this, item);
-                        return;
-                    }
                 }
 
                 if (StrmMediaInfoService.NeedsRestore(item, cacheData, _libraryManager))

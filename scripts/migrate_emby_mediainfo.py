@@ -4,7 +4,7 @@
 
 特性：
 1. 默认在对应 `.strm` 同目录生成 `{basename}.strmtool.json`，不修改、不删除原 `*-mediainfo.json`。
-2. 自动读取同目录 `.strm` 计算 SHA256 内容指纹 (`strmContentHash`)，满足 Jellyfin 版缓存校验。
+2. 自动校验同目录 `.strm` 存在且包含非空有效内容（支持 UTF-8 / UTF-16 / UTF-32 BOM）。
 3. 自动完成 Emby -> Jellyfin MediaStream 结构映射：
    - 字符串/数值枚举 `Type` / `DeliveryMethod` 转为 Jellyfin 整数枚举（两套枚举编号不同）；
    - 过滤 Emby 专有的 `Attachment` 流，以及纯音频中以字幕形式导出的内嵌/外挂歌词流；
@@ -26,7 +26,6 @@ import argparse
 import codecs
 import contextlib
 import datetime as dt
-import hashlib
 import json
 import os
 import re
@@ -370,9 +369,9 @@ def safe_int(val: Any, default: int = 0) -> int:
     return default
 
 
-def compute_strm_content_hash(strm_path: str) -> str | None:
+def has_valid_strm_content(strm_path: str) -> bool:
     """
-    按 C# File.ReadLines 的 BOM 检测规则读取首个非空白行，计算大写 SHA256 Hex。
+    按 C# File.ReadLines 的 BOM 检测规则检查 .strm 文件可读且存在非空白行。
     """
     try:
         with open(strm_path, "rb") as source:
@@ -384,12 +383,11 @@ def compute_strm_content_hash(strm_path: str) -> str | None:
             encoding = "utf-16"
         with open(strm_path, encoding=encoding) as f:
             for line in f:
-                trimmed = line.strip()
-                if trimmed:
-                    return hashlib.sha256(trimmed.encode("utf-8")).hexdigest().upper()
-        return None
+                if line.strip():
+                    return True
+        return False
     except (OSError, UnicodeError):
-        return None
+        return False
 
 
 def is_remote_url(path_val: Any) -> bool:
@@ -531,7 +529,6 @@ def convert_single_stream(raw: dict[str, Any], has_video: bool) -> dict[str, Any
 
 def build_jellyfin_cache_payload(
     emby_json_data: Any,
-    strm_hash: str,
     include_audio: bool = True,
     strm_dir: str | None = None,
     base_name: str | None = None,
@@ -640,7 +637,6 @@ def build_jellyfin_cache_payload(
         "version": "1.0",
         "timestamp": now_iso,
         "mediaStreams": converted_streams,
-        "strmContentHash": strm_hash,
         "isValid": True,
         "size": size,
     }
@@ -733,14 +729,12 @@ def process_mediainfo_file(
     except Exception as ex:
         return ConvertResult("error", source_json_path, target_json_path, f"JSON read error: {ex}")
 
-    strm_hash = compute_strm_content_hash(strm_path)
-    if not strm_hash:
+    if not has_valid_strm_content(strm_path):
         return ConvertResult("error", source_json_path, target_json_path, ".strm file is empty or unreadable")
 
     notices: list[tuple[str, str]] = []
     payload, reason = build_jellyfin_cache_payload(
         emby_data,
-        strm_hash=strm_hash,
         include_audio=include_audio,
         strm_dir=dir_name,
         base_name=base_name,

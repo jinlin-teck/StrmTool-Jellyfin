@@ -24,9 +24,6 @@ namespace StrmTool
         [JsonPropertyName("mediaStreams")]
         public List<MediaStream> MediaStreams { get; set; }
 
-        [JsonPropertyName("strmContentHash")]
-        public string StrmContentHash { get; set; }
-
         [JsonPropertyName("isValid")]
         public bool IsValid { get; set; }
 
@@ -76,7 +73,7 @@ namespace StrmTool
         public List<string> Genres { get; set; }
 
         /// <summary>
-        /// 从探测结果构建缓存元数据载荷（不含媒体流与指纹，由保存方传入/填充）。
+        /// 从探测结果构建缓存元数据载荷（不含媒体流，由保存方传入）。
         /// </summary>
         public static MediaInfoCacheData FromProbeResult(MediaProbeResult probe)
         {
@@ -106,7 +103,7 @@ namespace StrmTool
         }
 
         /// <summary>
-        /// 从库条目当前状态构建缓存元数据载荷（导出任务用；不含媒体流与指纹）。
+        /// 从库条目当前状态构建缓存元数据载荷（导出任务用；不含媒体流）。
         /// 分辨率优先取条目元数据，缺失时退回从视频流计算；音频标签字段仅在信息完整时标记已探测。
         /// </summary>
         public static MediaInfoCacheData FromLibraryItem(

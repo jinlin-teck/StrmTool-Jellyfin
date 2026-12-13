@@ -175,12 +175,19 @@ public sealed class MediaInfoServiceTests
                 DefaultVideoStreamIndex = 99, HasSubtitles = true,
                 Size = 100000, RunTimeTicks = 72000000000, Container = "mkv", Width = 1920, Height = 1080, TotalBitrate = 1000
             };
-            File.WriteAllText(item.Path, "https://example.invalid/old.mkv");
-            var cache = new MediaInfoCache(NullLogger.Instance);
-            await cache.SaveFullCacheAsync(item.Path,
-                new List<MediaStream> { new() { Type = MediaStreamType.Video, Index = 0, Width = 1920, Height = 1080 } },
-                new MediaInfoCacheData { Size = 100000, RunTimeTicks = 72000000000, Container = "mkv" });
             File.WriteAllText(item.Path, "https://example.invalid/new.mp4");
+            if (!cacheEnabled || ignoreCache)
+            {
+                var cache = new MediaInfoCache(NullLogger.Instance);
+                await cache.SaveFullCacheAsync(item.Path,
+                    new List<MediaStream> { new() { Type = MediaStreamType.Video, Index = 0, Width = 1920, Height = 1080 } },
+                    new MediaInfoCacheData { Size = 100000, RunTimeTicks = 72000000000, Container = "mkv" });
+            }
+            else
+            {
+                // 坏缓存会被自动隔离并触发重新探测
+                File.WriteAllText(Path.Combine(directory, "movie.strmtool.json"), "{invalid-json");
+            }
             var mediaInfo = new MediaInfo
             {
                 Size = 200000, RunTimeTicks = 36000000000, Container = "mp4", Bitrate = 2000,
@@ -202,6 +209,45 @@ public sealed class MediaInfoServiceTests
             Assert.True(item.IsShortcut);
             Assert.Equal("https://example.invalid/new.mp4", item.ShortcutPath);
             Assert.True(item.Saves > 0);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public async Task ExtractionReusesExistingCacheAfterStrmUrlChanges()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "strmtool-reuse-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var item = new TestVideo { Id = Guid.NewGuid(), Path = Path.Combine(directory, "movie.strm") };
+            File.WriteAllText(item.Path, "https://example.invalid/115/movie.mkv");
+            var cache = new MediaInfoCache(NullLogger.Instance);
+            await cache.SaveFullCacheAsync(item.Path,
+                new List<MediaStream> { new() { Type = MediaStreamType.Video, Index = 0, Codec = "hevc", Width = 3840, Height = 2160 } },
+                new MediaInfoCacheData { Size = 100000, RunTimeTicks = 72000000000, Container = "mkv", Width = 3840, Height = 2160, TotalBitrate = 2000 });
+
+            File.WriteAllText(item.Path, "https://example.invalid/115-openapi/movie.mkv");
+            int probeCalls = 0;
+            var encoder = Proxy<IMediaEncoder>((method, args) =>
+            {
+                if (method.Name == nameof(IMediaEncoder.GetMediaInfo)) probeCalls++;
+                return Task.FromResult<MediaInfo>(null);
+            });
+            var repository = Proxy<IMediaStreamRepository>((method, args) =>
+            {
+                if (method.Name == nameof(IMediaStreamRepository.SaveMediaStreams))
+                    item.Streams = ((IReadOnlyList<MediaStream>)args[1]).ToList();
+                return null;
+            });
+            var library = Proxy<ILibraryManager>((method, args) => null);
+            using var task = new ExtractHarness(library, encoder, repository, cacheEnabled: true, ignoreCache: false, ignoreExisting: false);
+            await task.ExtractSingleItemAsync(item, CancellationToken.None);
+
+            Assert.Equal(0, probeCalls);
+            Assert.Single(item.Streams);
+            Assert.Equal(100000L, item.Size);
+            Assert.Equal(3840, item.Width);
         }
         finally { Directory.Delete(directory, true); }
     }

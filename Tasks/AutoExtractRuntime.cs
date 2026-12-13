@@ -52,7 +52,6 @@ namespace StrmTool
             try
             {
                 _updateListener = new ItemUpdateListener(libraryManager, logger, config, mediaCache);
-                _updateListener.StrmSourceChanged += _onStrmFileDetected;
             }
             catch (Exception ex)
             {
@@ -116,7 +115,6 @@ namespace StrmTool
 
                 if (_updateListener != null)
                 {
-                    _updateListener.StrmSourceChanged -= _onStrmFileDetected;
                     _updateListener.Dispose();
                     _updateListener = null;
                 }

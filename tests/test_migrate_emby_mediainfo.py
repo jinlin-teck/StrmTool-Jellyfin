@@ -2,7 +2,6 @@
 
 import codecs
 import concurrent.futures
-import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -83,7 +82,6 @@ class MigrationTests(unittest.TestCase):
                 "MediaStreams": [{"Type": "Video", "Codec": "h264", "Index": 0}],
                 "RunTimeTicks": 0,
             }}],
-            strm_hash="H",
         )
         self.assertIsNone(reason)
         self.assertNotIn("runTimeTicks", payload)
@@ -104,7 +102,6 @@ class MigrationTests(unittest.TestCase):
                 {"Type": 2, "Codec": "hevc", "Index": 0},
                 {"Type": 1, "Codec": "aac", "Index": 1},
             ]}}],
-            strm_hash="H",
         )
         self.assertIsNone(reason)
         self.assertEqual([1, 0], [stream["Type"] for stream in payload["mediaStreams"]])
@@ -160,7 +157,6 @@ class MigrationTests(unittest.TestCase):
                 {"Type": "Subtitle", "Codec": "text", "Index": 1, "Extradata": "embedded lyrics"},
                 {"Type": "Subtitle", "Codec": "lrc", "Index": 2, "IsExternal": True, "Path": "song.lrc"},
             ]}}],
-            strm_hash="H",
             include_audio=True,
             strm_dir=str(folder),
             base_name="song",
@@ -191,7 +187,6 @@ class MigrationTests(unittest.TestCase):
         payload, reason = M["build_jellyfin_cache_payload"](
             [{"MediaSourceInfo": {"MediaStreams": [{"Type": "Audio", "Codec": "flac", "Index": 0}]},
               "AudioMetadata": audio_metadata}],
-            strm_hash="H",
             notices=notices,
         )
         self.assertIsNone(reason)
@@ -228,7 +223,6 @@ class MigrationTests(unittest.TestCase):
         payload, reason = M["build_jellyfin_cache_payload"](
             [{"MediaSourceInfo": {"MediaStreams": [{"Type": "Audio", "Index": 0}]},
               "AudioMetadata": audio_metadata}],
-            strm_hash="H",
             notices=notices,
         )
         self.assertIsNone(reason)
@@ -288,7 +282,6 @@ class MigrationTests(unittest.TestCase):
                 payload, reason = M["build_jellyfin_cache_payload"](
                     [{"MediaSourceInfo": {"MediaStreams": [{"Type": "Audio", "Index": 0}]},
                       "AudioMetadata": metadata}],
-                    strm_hash="H",
                     notices=notices,
                 )
                 self.assertIsNone(reason)
@@ -412,7 +405,6 @@ class MigrationTests(unittest.TestCase):
                 {"Type": "Video", "Codec": "h264", "Index": 0},
                 {"Type": "Audio", "Codec": "aac", "Index": 1},
             ]}, "AudioMetadata": metadata}],
-            strm_hash="H",
         )
         self.assertIsNone(reason)
         for key in ("audioTagsProbed", "title", "album", "artists", "albumArtists",
@@ -430,7 +422,6 @@ class MigrationTests(unittest.TestCase):
                 {"Type": "Subtitle", "Codec": "text", "Index": 5},
                 {"Type": "Subtitle", "Codec": "lrc", "Index": 6, "IsExternal": True, "Path": "song.lrc"},
             ]}}],
-            strm_hash="H",
             strm_dir=str(folder),
             base_name="song",
         )
@@ -447,7 +438,6 @@ class MigrationTests(unittest.TestCase):
         no_lyrics.mkdir()
         payload, reason = M["build_jellyfin_cache_payload"](
             [{"MediaSourceInfo": {"MediaStreams": streams}}],
-            strm_hash="H",
             strm_dir=str(no_lyrics),
             base_name="song",
         )
@@ -460,7 +450,6 @@ class MigrationTests(unittest.TestCase):
             [{"MediaSourceInfo": {"MediaStreams": streams + [
                 {"Type": "Subtitle", "Codec": "text", "Index": 5},
             ]}}],
-            strm_hash="H",
             strm_dir=str(embedded_only),
             base_name="song",
         )
@@ -512,16 +501,17 @@ class MigrationTests(unittest.TestCase):
         self.assertIn("音频标签提示", result.stderr)
         self.assertFalse(source.with_name("song.strmtool.json").exists())
 
-    def test_bom_hashes(self):
+    def test_bom_strm_content_validation(self):
         target = "https://example.com/电影"
-        expected = hashlib.sha256(target.encode()).hexdigest().upper()
         path = self.root / "encoding.strm"
         for encoding, bom in (("utf-8", b""), ("utf-8", codecs.BOM_UTF8),
                               ("utf-16-le", codecs.BOM_UTF16_LE), ("utf-16-be", codecs.BOM_UTF16_BE),
                               ("utf-32-le", codecs.BOM_UTF32_LE), ("utf-32-be", codecs.BOM_UTF32_BE)):
             with self.subTest(encoding=encoding, bom=bom):
                 path.write_bytes(bom + ("\r\n  " + target + " \r\nignored").encode(encoding))
-                self.assertEqual(expected, M["compute_strm_content_hash"](str(path)))
+                self.assertTrue(M["has_valid_strm_content"](str(path)))
+        path.write_text("   \r\n\t  ", encoding="utf-8")
+        self.assertFalse(M["has_valid_strm_content"](str(path)))
 
     def test_conflicting_outputs_fail_before_any_write(self):
         a, b = self.source("a"), self.source("b")
@@ -619,7 +609,7 @@ class Program {
     static void Main(string[] paths) {
         var reader = new MediaInfoCache(NullLogger.Instance);
         foreach (var path in paths) {
-            Check(reader.TryGetFullCache(path, out var cache, verifyContentHash: true));
+            Check(reader.TryGetFullCache(path, out var cache));
             var s = cache.MediaStreams;
             Check(s[0].VideoRangeType.ToString() == "HDR10");
             Check(s[1].VideoRangeType.ToString() == "HLG");
@@ -800,8 +790,8 @@ class Program
         var reader = new MediaInfoCache(NullLogger.Instance);
 
         string musicStrm = Path.Combine(musicDir, "song.strm");
-        Check(reader.TryGetFullCache(musicStrm, out var cache, verifyContentHash: true),
-            "music cache must pass content hash verification");
+        Check(reader.TryGetFullCache(musicStrm, out var cache),
+            "music cache must be readable");
         Check(cache.AudioTagsProbed == true, "audioTagsProbed must stay true");
         Check(cache.Title == "雪地上的回忆", "title");
         Check(cache.Album == "皇牌影视金曲", "album");
@@ -887,7 +877,7 @@ class Program
         Check(probeCalls == 0, "repeated extraction must still not call encoder");
 
         string legacyStrm = Path.Combine(legacyDir, "old-song.strm");
-        Check(reader.TryGetFullCache(legacyStrm, out var legacyCache, verifyContentHash: true),
+        Check(reader.TryGetFullCache(legacyStrm, out var legacyCache),
             "legacy cache readable");
         Check(legacyCache.AudioTagsProbed == null, "legacy cache keeps missing probed flag");
         Check(legacyCache.Title == "旧标题", "legacy cache still migrates available tags");
@@ -953,7 +943,7 @@ class Program
         Check(legacyProbeCalls == 1, "unprobed cache must keep controlled probe behavior");
         Check(legacyAudio.Name == "探测标题", "probe metadata applied");
         Check(legacyAudio.Album == "探测专辑", "probe album applied");
-        Check(reader.TryGetFullCache(legacyStrm, out var upgraded, verifyContentHash: true), "upgraded cache readable");
+        Check(reader.TryGetFullCache(legacyStrm, out var upgraded), "upgraded cache readable");
         Check(upgraded.AudioTagsProbed == true, "probe upgrades cache probed flag");
 
         Console.WriteLine("Jellyfin music cache validation passed");

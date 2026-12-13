@@ -2,8 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -37,17 +35,9 @@ namespace StrmTool
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         };
 
-        private readonly Func<bool> _verifyContentHashDefault;
-
-        public MediaInfoCache(ILogger logger, Func<bool> verifyContentHashDefault = null)
+        public MediaInfoCache(ILogger logger)
         {
             _logger = logger;
-            _verifyContentHashDefault = verifyContentHashDefault ?? GetConfiguredVerifyContentHash;
-        }
-
-        private static bool GetConfiguredVerifyContentHash()
-        {
-            return Plugin.Instance?.Configuration?.VerifyStrmContentHash ?? true;
         }
 
         /// <summary>
@@ -144,7 +134,7 @@ namespace StrmTool
         }
 
         /// <summary>
-        /// 验证缓存数据结构有效性（不含指纹校验）。
+        /// 验证缓存数据结构有效性。
         /// 结构无效的文件视为坏缓存，隔离为 .bak 以便后续重新探测覆写。
         /// </summary>
         private bool ValidateCacheStructure(MediaInfoCacheData cache, string cachePath, bool requireMediaStreams)
@@ -162,27 +152,6 @@ namespace StrmTool
             }
 
             return true;
-        }
-
-        /// <summary>
-        /// 验证缓存数据是否有效
-        /// </summary>
-        private bool ValidateCacheData(MediaInfoCacheData cache, string strmPath, bool requireMediaStreams = true, bool? verifyContentHash = null)
-        {
-            if (!ValidateCacheStructure(cache, GetCachePath(strmPath), requireMediaStreams))
-                return false;
-
-            bool shouldVerify = verifyContentHash ?? _verifyContentHashDefault();
-            if (!shouldVerify)
-            {
-                // 仅跳过读取时的校验，不迁移或回写指纹；重新启用后仍使用原指纹判断有效性。
-                return true;
-            }
-
-            // 旧缓存没有内容指纹，无法判断 STRM 是否已更换媒体源。
-            // STRM 文件暂不可读（哈希为 null）时同样判为无效，触发重探测而非使用过期缓存。
-            return !string.IsNullOrEmpty(cache.StrmContentHash) &&
-                   string.Equals(cache.StrmContentHash, GetStrmContentHash(strmPath), StringComparison.Ordinal);
         }
 
         /// <summary>
@@ -244,38 +213,11 @@ namespace StrmTool
         }
 
         /// <summary>
-        /// 计算 STRM 有效内容的 SHA256 指纹。
-        /// 与 ReadStrmSourcePath 的读取语义一致：取首个非空白行并 trim，
-        /// 避免纯空白/换行差异导致缓存失效与不必要的重探测。
-        /// 文件不可读或无有效内容时返回 null，由调用方按"缓存无效/跳过探测"降级处理。
-        /// </summary>
-        internal static string GetStrmContentHash(string strmPath)
-        {
-            try
-            {
-                foreach (var line in File.ReadLines(strmPath))
-                {
-                    var trimmed = line.Trim();
-                    if (trimmed.Length > 0)
-                    {
-                        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(trimmed)));
-                    }
-                }
-
-                return null;
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
-            {
-                return null;
-            }
-        }
-
-        /// <summary>
         /// 检查并读取缓存（同步版本，保持兼容性）
         /// </summary>
-        public bool TryGetCachedMediaStreams(string strmPath, out List<MediaStream> mediaStreams, bool? verifyContentHash = null)
+        public bool TryGetCachedMediaStreams(string strmPath, out List<MediaStream> mediaStreams)
         {
-            var result = TryReadCacheAsync(strmPath, requireMediaStreams: true, verifyContentHash, CancellationToken.None)
+            var result = TryReadCacheAsync(strmPath, requireMediaStreams: true, CancellationToken.None)
                 .ConfigureAwait(false).GetAwaiter().GetResult();
             mediaStreams = result.found ? result.cache.MediaStreams : null;
             return result.found;
@@ -425,14 +367,12 @@ namespace StrmTool
         /// <param name="strmPath">strm 文件路径</param>
         /// <param name="mediaStreams">要缓存的媒体流（快照脱敏在锁内进行，不修改调用方对象）</param>
         /// <param name="metadata">元数据载荷（Size/时长/容器/分辨率/码率/音频标签等），可由 <see cref="MediaInfoCacheData.FromProbeResult"/> 或 <see cref="MediaInfoCacheData.FromLibraryItem"/> 构建</param>
-        /// <param name="expectedStrmContentHash">期望的 STRM 内容指纹；不匹配时放弃保存（TOCTOU 防护）</param>
         /// <param name="onlyIfMissing">仅当缓存文件不存在时才写入（导出任务用，不覆盖已有缓存）</param>
         /// <param name="cancellationToken">取消令牌</param>
         public async Task<bool> SaveFullCacheAsync(
             string strmPath,
             IEnumerable<MediaStream> mediaStreams,
             MediaInfoCacheData metadata,
-            string expectedStrmContentHash = null,
             bool onlyIfMissing = false,
             CancellationToken cancellationToken = default)
         {
@@ -444,20 +384,6 @@ namespace StrmTool
                 if (!valid || (onlyIfMissing && File.Exists(cachePath)))
                     return false;
 
-                var strmContentHash = GetStrmContentHash(strmPath);
-                if (strmContentHash == null)
-                {
-                    _logger.LogWarning("STRM file unreadable; skipping cache save for {Path}", strmPath);
-                    return false;
-                }
-
-                if (expectedStrmContentHash != null &&
-                    !string.Equals(expectedStrmContentHash, strmContentHash, StringComparison.Ordinal))
-                {
-                    _logger.LogWarning("STRM content changed during cache save; skipping cache save for {Path}", strmPath);
-                    return false;
-                }
-
                 var streamsToCache = CreateStreamsForCache(mediaStreams, strmPath);
 
                 var cache = new MediaInfoCacheData
@@ -465,7 +391,6 @@ namespace StrmTool
                     Version = "1.0",
                     Timestamp = DateTime.UtcNow,
                     MediaStreams = streamsToCache,
-                    StrmContentHash = strmContentHash,
                     IsValid = true,
                     Size = metadata?.Size ?? 0,
                     RunTimeTicks = metadata?.RunTimeTicks,
@@ -509,9 +434,9 @@ namespace StrmTool
         /// <summary>
         /// 尝试读取完整缓存数据（包含元数据）
         /// </summary>
-        public bool TryGetFullCache(string strmPath, out MediaInfoCacheData cacheData, bool? verifyContentHash = null)
+        public bool TryGetFullCache(string strmPath, out MediaInfoCacheData cacheData)
         {
-            var result = TryReadCacheAsync(strmPath, requireMediaStreams: false, verifyContentHash, CancellationToken.None)
+            var result = TryReadCacheAsync(strmPath, requireMediaStreams: false, CancellationToken.None)
                 .ConfigureAwait(false).GetAwaiter().GetResult();
             cacheData = result.cache;
             return result.found;
@@ -522,15 +447,15 @@ namespace StrmTool
         /// 供异步链路使用，避免在 async 方法中同步阻塞线程池线程。
         /// </summary>
         public async Task<MediaInfoCacheData> GetFullCacheAsync(
-            string strmPath, bool? verifyContentHash = null, CancellationToken cancellationToken = default)
+            string strmPath, CancellationToken cancellationToken = default)
         {
-            var result = await TryReadCacheAsync(strmPath, requireMediaStreams: false, verifyContentHash, cancellationToken)
+            var result = await TryReadCacheAsync(strmPath, requireMediaStreams: false, cancellationToken)
                 .ConfigureAwait(false);
             return result.found ? result.cache : null;
         }
 
         private async Task<(bool found, MediaInfoCacheData cache)> TryReadCacheAsync(
-            string strmPath, bool requireMediaStreams, bool? verifyContentHash, CancellationToken cancellationToken)
+            string strmPath, bool requireMediaStreams, CancellationToken cancellationToken)
         {
             var gate = GetCacheLock(strmPath);
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -545,7 +470,7 @@ namespace StrmTool
                 var json = await File.ReadAllTextAsync(cachePath, cancellationToken).ConfigureAwait(false);
                 var cache = JsonSerializer.Deserialize<MediaInfoCacheData>(json, JsonOptions);
 
-                if (!ValidateCacheData(cache, strmPath, requireMediaStreams, verifyContentHash))
+                if (!ValidateCacheStructure(cache, cachePath, requireMediaStreams))
                     return (false, null);
 
                 RestoreSubtitlePaths(cache.MediaStreams, strmPath);

@@ -12,8 +12,8 @@
    - 采用同目录临时文件原子发布：默认使用硬链接保证目标已存在时绝不覆盖；指定 `--overwrite` 时使用 `os.replace`。
    - 多个输入映射到同一输出文件时，在写入前报错退出（包括 `--overwrite` / `--dry-run`）；重复的源文件与目标组合自动去重。
 
-2. **内容指纹对齐 (`strmContentHash`)**
-   - 默认使用 UTF-8，并识别 UTF-8 / UTF-16 / UTF-32 BOM；读取 `.strm` 首个非空白行并去除首尾空白，计算大写 SHA256 十六进制字符串，与插件的内容指纹校验对接。无法解码的文件计入错误，不中断其他文件迁移。
+2. **`.strm` 文件有效性校验**
+   - 默认使用 UTF-8，并识别 UTF-8 / UTF-16 / UTF-32 BOM；确认同目录 `.strm` 存在且包含非空白内容。空文件或无法解码的文件计入错误，不中断其他文件迁移。
 
 3. **Emby → Jellyfin 流结构深度映射**
    - **枚举数值化**：将 Emby 的字符串枚举 `Type`（`Audio`/`Video`/`Subtitle`/`EmbeddedImage`/`Data`/`Lyric`）或数值枚举（Emby 的 `Audio=1`/`Video=2`/`Subtitle=3`/`EmbeddedImage=4`/`Attachment=5`/`Data=6`）转换为 Jellyfin 的整数枚举（`0`~`5`）。
@@ -140,4 +140,4 @@ python3 scripts/migrate_emby_mediainfo.py --overwrite "/opt/appdata/emby/strm/NA
 python3 -B -m unittest discover -s tests -p 'test_migrate_*.py' -v
 ```
 
-测试使用临时目录，不操作真实媒体库。安装 .NET SDK 时，还会调用项目实际的 Jellyfin 缓存读取逻辑验证转换结果与内容指纹；没有 SDK 时跳过该集成测试。
+测试使用临时目录，不操作真实媒体库。安装 .NET SDK 时，还会调用项目实际的 Jellyfin 缓存读取逻辑验证转换结果；没有 SDK 时跳过该集成测试。

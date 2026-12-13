@@ -208,23 +208,10 @@ namespace StrmTool
 
             try
             {
-                var strmContentHash = MediaInfoCache.GetStrmContentHash(item.Path);
-                if (strmContentHash == null)
-                {
-                    _logger.LogWarning("STRM file unreadable or empty: {Path}; skipping probe", item.Path);
-                    return result;
-                }
-
                 var strmContent = ReadStrmTargetPath(item.Path, _logger);
-                if (!string.Equals(strmContentHash, MediaInfoCache.GetStrmContentHash(item.Path), StringComparison.Ordinal))
-                {
-                    _logger.LogWarning("STRM content changed while reading {Path}; skipping probe", item.Path);
-                    return result;
-                }
-
                 if (string.IsNullOrWhiteSpace(strmContent))
                 {
-                    _logger.LogWarning("STRM file is empty: {Path}", item.Path);
+                    _logger.LogWarning("STRM file is empty or unreadable: {Path}", item.Path);
                     return result;
                 }
 
@@ -244,18 +231,11 @@ namespace StrmTool
 
                 if (mediaInfo?.MediaStreams != null && mediaInfo.MediaStreams.Count > 0)
                 {
-                    if (!string.Equals(strmContentHash, MediaInfoCache.GetStrmContentHash(item.Path), StringComparison.Ordinal))
-                    {
-                        _logger.LogWarning("STRM content changed during probing {Path}; discarding result", item.Path);
-                        return result;
-                    }
-
                     // 填充返回结果（包含需要的元数据，供缓存使用）
                     result.MediaStreams = mediaInfo.MediaStreams.ToList();
                     result.Size = mediaInfo.Size.GetValueOrDefault();
                     result.RunTimeTicks = mediaInfo.RunTimeTicks;
                     result.Container = mediaInfo.Container;
-                    result.StrmContentHash = strmContentHash;
                     result.TargetPath = strmContent;
                     result.TotalBitrate = (int)Math.Min(int.MaxValue, mediaInfo.Bitrate.GetValueOrDefault());
 

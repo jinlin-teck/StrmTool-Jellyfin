@@ -53,70 +53,54 @@ namespace StrmTool.Tests
         }
 
         [Fact]
-        public void MissingConfigurationFieldDefaultsToStrictValidation()
+        public void LegacyConfigurationXmlWithRemovedFieldDeserializesCleanly()
         {
-            Assert.True(new PluginConfiguration().VerifyStrmContentHash);
             var serializer = new XmlSerializer(typeof(PluginConfiguration));
-            using var reader = new StringReader("<PluginConfiguration />");
+            using var reader = new StringReader("<PluginConfiguration><VerifyStrmContentHash>true</VerifyStrmContentHash></PluginConfiguration>");
             var config = (PluginConfiguration)serializer.Deserialize(reader);
-            Assert.True(config.VerifyStrmContentHash);
+            Assert.True(config.EnableAutoExtract);
+            Assert.True(config.EnableMediaInfoCache);
         }
 
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task MatchingCacheCanBeReadWithoutChangingTheFile(bool streamsOnly)
+        public async Task ValidCacheCanBeReadWithoutChangingTheFile(bool streamsOnly)
         {
             await SaveOriginalAsync();
             string originalJson = File.ReadAllText(CachePath);
 
-            Assert.True(ReadCache(streamsOnly, true));
+            Assert.True(ReadCache(streamsOnly));
             Assert.Equal(originalJson, File.ReadAllText(CachePath));
         }
 
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task ChangedSourceIsRejectedByDefaultAndExplicitStrictValidation(bool streamsOnly)
+        public async Task ChangedStrmUrlReusesCacheWithoutChangingTheFile(bool streamsOnly)
         {
             await SaveOriginalAsync();
-            File.WriteAllText(StrmPath, "https://example.invalid/media-b.mkv");
-
-            Assert.False(ReadCache(streamsOnly, null));
-            Assert.False(ReadCache(streamsOnly, true));
-        }
-
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task DisabledReadsPreserveOriginalFingerprintAndRejectCacheWhenReenabled(bool streamsOnly)
-        {
-            var original = await SaveOriginalAsync();
             string originalJson = File.ReadAllText(CachePath);
             File.WriteAllText(StrmPath, "https://example.invalid/media-b.mkv");
 
-            Assert.True(ReadCache(streamsOnly, false));
-            Assert.True(_cache.TryGetFullCache(StrmPath, out var reused, verifyContentHash: false));
-            Assert.Equal(original.StrmContentHash, reused.StrmContentHash);
+            Assert.True(ReadCache(streamsOnly));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out var reused));
             Assert.Equal(100, reused.Size);
             Assert.Equal("h264", Assert.Single(reused.MediaStreams).Codec);
             Assert.Equal(originalJson, File.ReadAllText(CachePath));
-            Assert.False(ReadCache(streamsOnly, true));
         }
 
         [Fact]
-        public async Task LegacyCacheWithoutFingerprintIsNotSilentlyMigrated()
+        public void LegacyCacheWithExtraFingerprintFieldRemainsReadable()
         {
-            var original = await SaveOriginalAsync();
-            original.StrmContentHash = null;
-            string legacyJson = JsonSerializer.Serialize(original);
+            File.WriteAllText(StrmPath, "https://example.invalid/media-b.mkv");
+            const string legacyJson = "{\"version\":\"1.0\",\"isValid\":true,\"size\":100,\"strmContentHash\":\"LEGACY\",\"mediaStreams\":[{\"Index\":0,\"Type\":1,\"Codec\":\"h264\"}]}";
             File.WriteAllText(CachePath, legacyJson);
 
-            Assert.True(_cache.TryGetFullCache(StrmPath, out var reused, verifyContentHash: false));
-            Assert.Null(reused.StrmContentHash);
-            Assert.True(_cache.TryGetCachedMediaStreams(StrmPath, out _, verifyContentHash: false));
-            Assert.False(_cache.TryGetFullCache(StrmPath, out _, verifyContentHash: true));
-            Assert.False(_cache.TryGetCachedMediaStreams(StrmPath, out _, verifyContentHash: true));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out var reused));
+            Assert.Equal(100, reused.Size);
+            Assert.True(_cache.TryGetCachedMediaStreams(StrmPath, out var streams));
+            Assert.Equal("h264", Assert.Single(streams).Codec);
             Assert.Equal(legacyJson, File.ReadAllText(CachePath));
         }
 
@@ -125,13 +109,13 @@ namespace StrmTool.Tests
         [InlineData("{}")]
         [InlineData("{\"isValid\":false,\"mediaStreams\":[]}")]
         [InlineData("{invalid-json")]
-        public void DisablingFingerprintValidationDoesNotAcceptInvalidCache(string json)
+        public void InvalidCacheIsRejectedAndQuarantined(string json)
         {
             File.WriteAllText(StrmPath, "https://example.invalid/media-a.mkv");
             File.WriteAllText(CachePath, json);
 
-            Assert.False(_cache.TryGetFullCache(StrmPath, out _, verifyContentHash: false));
-            Assert.False(_cache.TryGetCachedMediaStreams(StrmPath, out _, verifyContentHash: false));
+            Assert.False(_cache.TryGetFullCache(StrmPath, out _));
+            Assert.False(_cache.TryGetCachedMediaStreams(StrmPath, out _));
 
             // 坏缓存被隔离为 .bak，原文件不再保留，后续探测会重新生成
             Assert.False(File.Exists(CachePath));
@@ -144,29 +128,45 @@ namespace StrmTool.Tests
             File.WriteAllText(StrmPath, "https://example.invalid/media-a.mkv");
             File.WriteAllText(CachePath, "{invalid-json");
 
-            Assert.False(_cache.TryGetFullCache(StrmPath, out _, verifyContentHash: false));
+            Assert.False(_cache.TryGetFullCache(StrmPath, out _));
             Assert.True(File.Exists(CachePath + ".bak"));
 
-            // 模拟重新探测后的保存：缓存文件重新生成且可通过指纹校验
+            // 模拟重新探测后的保存：缓存文件重新生成且可正常读取
             await _cache.SaveFullCacheAsync(StrmPath, Streams("h264"), CacheMeta(100, 1000, "mkv"));
             Assert.True(File.Exists(CachePath));
-            Assert.True(_cache.TryGetFullCache(StrmPath, out var regenerated, verifyContentHash: true));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out var regenerated));
             Assert.Equal(100, regenerated.Size);
         }
 
         [Fact]
-        public void StreamsReaderStillRequiresMediaStreamsWhenValidationIsDisabled()
+        public void StreamsReaderRequiresMediaStreamsAndQuarantinesMissingStreams()
         {
             File.WriteAllText(StrmPath, "https://example.invalid/media-a.mkv");
             const string json = "{\"isValid\":true,\"size\":100}";
             File.WriteAllText(CachePath, json);
 
-            Assert.True(_cache.TryGetFullCache(StrmPath, out _, verifyContentHash: false));
-            Assert.False(_cache.TryGetCachedMediaStreams(StrmPath, out _, verifyContentHash: false));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out _));
+            Assert.False(_cache.TryGetCachedMediaStreams(StrmPath, out _));
 
             // 缺少媒体流的坏缓存被隔离为 .bak
             Assert.False(File.Exists(CachePath));
             Assert.True(File.Exists(CachePath + ".bak"));
+        }
+
+        [Fact]
+        public void EmptyMediaStreamsArrayIsAcceptedByBothReadersWithoutQuarantine()
+        {
+            File.WriteAllText(StrmPath, "https://example.invalid/media-a.mkv");
+            const string json = "{\"isValid\":true,\"size\":100,\"mediaStreams\":[]}";
+            File.WriteAllText(CachePath, json);
+
+            Assert.True(_cache.TryGetFullCache(StrmPath, out var full));
+            Assert.Empty(full.MediaStreams);
+            Assert.True(_cache.TryGetCachedMediaStreams(StrmPath, out var streams));
+            Assert.Empty(streams);
+
+            Assert.True(File.Exists(CachePath));
+            Assert.False(File.Exists(CachePath + ".bak"));
         }
 
         [Theory]
@@ -176,25 +176,23 @@ namespace StrmTool.Tests
         {
             await SaveOriginalAsync();
             string originalJson = File.ReadAllText(CachePath);
-            File.WriteAllText(StrmPath, "https://example.invalid/media-b.mkv");
 
             for (int i = 0; i < 128; i++)
             {
                 if (streamsOnly)
                 {
-                    Assert.True(_cache.TryGetCachedMediaStreams(StrmPath, out var streams, verifyContentHash: false));
+                    Assert.True(_cache.TryGetCachedMediaStreams(StrmPath, out var streams));
                     Assert.Single(streams).Codec = "modified-by-caller";
                 }
                 else
                 {
-                    Assert.True(_cache.TryGetFullCache(StrmPath, out var snapshot, verifyContentHash: false));
+                    Assert.True(_cache.TryGetFullCache(StrmPath, out var snapshot));
                     snapshot.Size = 999;
                     Assert.Single(snapshot.MediaStreams).Codec = "modified-by-caller";
                 }
             }
 
             Assert.Equal(originalJson, File.ReadAllText(CachePath));
-            Assert.False(ReadCache(streamsOnly, true));
             Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
         }
 
@@ -202,15 +200,14 @@ namespace StrmTool.Tests
         public async Task ConcurrentReadsDoNotOverwriteNewProbeData()
         {
             await SaveOriginalAsync();
-            File.WriteAllText(StrmPath, "https://example.invalid/media-b.mkv");
             var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var readers = Enumerable.Range(0, 4).Select(readerIndex => Task.Run(async () =>
             {
                 await start.Task;
                 for (int i = 0; i < 128; i++)
                 {
-                    Assert.True(_cache.TryGetFullCache(StrmPath, out _, verifyContentHash: false));
-                    Assert.True(_cache.TryGetCachedMediaStreams(StrmPath, out _, verifyContentHash: false));
+                    Assert.True(_cache.TryGetFullCache(StrmPath, out _));
+                    Assert.True(_cache.TryGetCachedMediaStreams(StrmPath, out _));
                 }
             })).ToArray();
             var writer = Task.Run(async () =>
@@ -225,7 +222,7 @@ namespace StrmTool.Tests
             start.SetResult(true);
             await Task.WhenAll(readers.Append(writer));
 
-            Assert.True(_cache.TryGetFullCache(StrmPath, out var current, verifyContentHash: true));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out var current));
             Assert.Equal(200, current.Size);
             Assert.Equal(2000L, current.RunTimeTicks);
             Assert.Equal("mp4", current.Container);
@@ -234,21 +231,7 @@ namespace StrmTool.Tests
         }
 
         [Fact]
-        public async Task BypassingReadsDoesNotDisableProbeSaveConsistencyCheck()
-        {
-            var original = await SaveOriginalAsync();
-            string originalJson = File.ReadAllText(CachePath);
-            File.WriteAllText(StrmPath, "https://example.invalid/media-b.mkv");
-
-            Assert.True(_cache.TryGetFullCache(StrmPath, out _, verifyContentHash: false));
-            Assert.False(await _cache.SaveFullCacheAsync(StrmPath, Streams("hevc"), CacheMeta(200, 2000, "mp4"),
-                expectedStrmContentHash: original.StrmContentHash));
-
-            Assert.Equal(originalJson, File.ReadAllText(CachePath));
-        }
-
-        [Fact]
-        public async Task ExportCannotRebindOldStreamsToChangedSource()
+        public async Task ExportPreservesExistingCache()
         {
             await SaveOriginalAsync();
             string originalJson = File.ReadAllText(CachePath);
@@ -258,7 +241,7 @@ namespace StrmTool.Tests
                 onlyIfMissing: true));
 
             Assert.Equal(originalJson, File.ReadAllText(CachePath));
-            Assert.False(_cache.TryGetFullCache(StrmPath, out _, verifyContentHash: true));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out _));
         }
 
         [Theory]
@@ -281,7 +264,7 @@ namespace StrmTool.Tests
                 new MediaInfoCache(NullLogger.Instance).SaveFullCacheAsync(
                     StrmPath, Streams("h264"), CacheMeta(100, 1000, "mkv"), onlyIfMissing: true)));
             Assert.Single(results, saved => saved);
-            Assert.True(_cache.TryGetFullCache(StrmPath, out _, verifyContentHash: true));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out _));
         }
 
         [Fact]
@@ -329,7 +312,6 @@ namespace StrmTool.Tests
             {
                 Version = "1.0",
                 IsValid = true,
-                StrmContentHash = "LEGACY",
                 MediaStreams = new List<MediaStream>
                 {
                     new() { Index = 0, Type = MediaStreamType.Video, Codec = "h264" },
@@ -341,7 +323,7 @@ namespace StrmTool.Tests
                 DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
             }));
 
-            Assert.True(_cache.TryGetFullCache(StrmPath, out var full, verifyContentHash: false));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out var full));
             Assert.Single(full.MediaStreams);
             Assert.DoesNotContain(full.MediaStreams, s => s.Type == MediaStreamType.Subtitle);
         }
@@ -352,12 +334,13 @@ namespace StrmTool.Tests
             File.WriteAllText(StrmPath, "https://example.invalid/media-a.mkv");
             Assert.True(await _cache.SaveFullCacheAsync(StrmPath, Streams("h264"), CacheMeta(100, 1000, "mkv")));
 
-            var cache = await _cache.GetFullCacheAsync(StrmPath, verifyContentHash: true);
+            var cache = await _cache.GetFullCacheAsync(StrmPath);
             Assert.NotNull(cache);
             Assert.Equal(100, cache.Size);
 
-            File.WriteAllText(StrmPath, "https://example.invalid/media-b.mkv");
-            Assert.Null(await _cache.GetFullCacheAsync(StrmPath, verifyContentHash: true));
+            File.WriteAllText(CachePath, "{invalid-json");
+            Assert.Null(await _cache.GetFullCacheAsync(StrmPath));
+            Assert.True(File.Exists(CachePath + ".bak"));
         }
 
         [Fact]
@@ -455,15 +438,15 @@ namespace StrmTool.Tests
         {
             File.WriteAllText(StrmPath, "https://example.invalid/media-a.mkv");
             await _cache.SaveFullCacheAsync(StrmPath, Streams("h264"), CacheMeta(100, 1000, "mkv"));
-            Assert.True(_cache.TryGetFullCache(StrmPath, out var original, verifyContentHash: true));
+            Assert.True(_cache.TryGetFullCache(StrmPath, out var original));
             return original;
         }
 
-        private bool ReadCache(bool streamsOnly, bool? verifyContentHash)
+        private bool ReadCache(bool streamsOnly)
         {
             return streamsOnly
-                ? _cache.TryGetCachedMediaStreams(StrmPath, out _, verifyContentHash)
-                : _cache.TryGetFullCache(StrmPath, out _, verifyContentHash);
+                ? _cache.TryGetCachedMediaStreams(StrmPath, out _)
+                : _cache.TryGetFullCache(StrmPath, out _);
         }
 
         private static MediaInfoCacheData CacheMeta(long size, long? runTimeTicks, string container, int totalBitrate = 0)

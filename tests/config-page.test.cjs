@@ -6,7 +6,7 @@ const path = require('node:path');
 const html = fs.readFileSync(path.join(__dirname, '../Configuration/configPage.html'), 'utf8');
 const script = html.match(/<script[^>]*>([\s\S]*?)<\/script>/)[1];
 const flush = () => new Promise(setImmediate);
-const defaults = { EnableAutoExtract: true, EnableMediaInfoCache: true, VerifyStrmContentHash: true, RefreshDelayMs: 1000, MaxConcurrentExtract: 5, MetadataRestoreTimeoutMinutes: 5 };
+const defaults = { EnableAutoExtract: true, EnableMediaInfoCache: true, RefreshDelayMs: 1000, MaxConcurrentExtract: 5, MetadataRestoreTimeoutMinutes: 5 };
 function setup() {
     const elements = Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m => [m[1], {
         value: '', checked: false, hidden: false, disabled: false, textContent: '', listeners: {},

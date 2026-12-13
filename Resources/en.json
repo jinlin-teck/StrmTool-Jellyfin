@@ -15,8 +15,6 @@
   "StrmTool.DescEnableAutoExtract": "When enabled, new strm files will automatically extract media info in the background without manual task execution",
   "StrmTool.LblEnableMediaInfoCache": "Enable media info caching",
   "StrmTool.DescEnableMediaInfoCache": "When enabled, extracted media info will be saved to xxx.strmtool.json files to avoid repeated probing",
-  "StrmTool.LblVerifyStrmContentHash": "Verify STRM content fingerprint",
-  "StrmTool.DescVerifyStrmContentHash": "Enabled: URL changes invalidate the cache and trigger re-probing. Disable only when media is unchanged after a path move. Cache reads never update fingerprints; re-enabling rejects missing or mismatched fingerprints.",
   "StrmTool.LblRefreshDelay": "Refresh delay",
   "StrmTool.DescRefreshDelay": "Milliseconds to wait after each media info refresh to avoid overwhelming remote servers",
   "StrmTool.BtnSave": "Save Settings",

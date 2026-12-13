@@ -86,10 +86,9 @@ namespace StrmTool
                 return false;
             }
 
-            var strmContentHash = MediaInfoCache.GetStrmContentHash(item.Path);
-            if (strmContentHash == null)
+            if (string.IsNullOrWhiteSpace(StrmPathHelper.ReadStrmTargetPath(item.Path, Logger)))
             {
-                Logger.LogWarning("{Name}: STRM file unreadable, skipping export", item.Name);
+                Logger.LogWarning("{Name}: STRM file missing, empty, or unreadable; skipping export", item.Name);
                 return false;
             }
 
@@ -100,7 +99,6 @@ namespace StrmTool
                 item.Path,
                 streams,
                 metadata,
-                expectedStrmContentHash: strmContentHash,
                 onlyIfMissing: true,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 

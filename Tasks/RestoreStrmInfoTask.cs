@@ -92,7 +92,7 @@ namespace StrmTool
         private async Task<bool> RestoreSingleItemAsync(
             StrmMediaInfoService service, MediaInfoCache cache, BaseItem item, CancellationToken cancellationToken)
         {
-            // 处理前重新读取缓存，确保仍有效（指纹校验内建）
+            // 处理前重新读取缓存，确保仍有效
             var cacheData = await cache.GetFullCacheAsync(item.Path, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
             if (cacheData == null)
